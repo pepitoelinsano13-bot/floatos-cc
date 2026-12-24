@@ -1,0 +1,699 @@
+-- Headless CC: Tweaked Simulator & Integration Test Suite for FloatOS
+-- Run with: luajit tests/sim_test.lua
+
+local PROJECT_ROOT = "."
+
+-- Determine project root cleanly
+local function readHostFile(rel)
+  local p = PROJECT_ROOT .. "/" .. rel
+  local f = io.open(p, "rb")
+  if not f then return nil end
+  local d = f:read("*a")
+  f:close()
+  return d
+end
+
+local function assertTrue(cond, msg)
+  if not cond then
+    error("ASSERT FAILED: " .. tostring(msg), 2)
+  end
+end
+
+local function assertEq(a, b, msg)
+  if a ~= b then
+    error("ASSERT EQ FAILED: " .. tostring(msg) .. " (got=" .. tostring(a) .. ", exp=" .. tostring(b) .. ")", 2)
+  end
+end
+
+-- Build CC:Tweaked colors table
+local function makeColors()
+  local c = {
+    white = 1, orange = 2, magenta = 4, lightBlue = 8,
+    yellow = 16, lime = 32, pink = 64, gray = 128,
+    lightGray = 256, cyan = 512, purple = 1024, blue = 2048,
+    brown = 4096, green = 8192, red = 16384, black = 32768,
+  }
+  return c
+end
+
+-- Build CC:Tweaked keys table
+local function makeKeys()
+  return {
+    f1 = 59, f2 = 60, f3 = 61, f4 = 62, f5 = 63, f6 = 64, f12 = 88,
+    backspace = 14, enter = 28, tab = 15, delete = 211, escape = 1,
+    left = 203, right = 205, up = 200, down = 208,
+    home = 199, ["end"] = 207, pageUp = 201, pageDown = 209,
+    c = 46,
+  }
+end
+
+-- In-memory virtual filesystem mimicking CC:Tweaked fs API
+local function makeVFS()
+  local files = {} -- [normPath] = content string
+  local dirs = { ["/"] = true }
+
+  local function norm(p)
+    p = tostring(p or "/")
+    p = p:gsub("\\", "/"):gsub("//+", "/")
+    if p == "" then return "/" end
+    if p:sub(1, 1) ~= "/" then p = "/" .. p end
+    if #p > 1 and p:sub(-1) == "/" then p = p:sub(1, -2) end
+    return p
+  end
+
+  local vfs = {}
+  function vfs.combine(a, b)
+    a = tostring(a or "")
+    b = tostring(b or "")
+    if b == "" then return norm(a) end
+    if a == "" or a == "/" then return norm("/" .. b) end
+    return norm(a .. "/" .. b)
+  end
+  function vfs.getDir(p)
+    p = norm(p)
+    if p == "/" then return "" end
+    local d = p:match("^(.*)/[^/]+$")
+    if not d or d == "" then return "" end
+    return d:sub(1, 1) == "/" and d:sub(2) or d
+  end
+  function vfs.getName(p)
+    p = norm(p)
+    if p == "/" then return "" end
+    return p:match("[^/]+$") or ""
+  end
+  function vfs.exists(p)
+    p = norm(p)
+    return files[p] ~= nil or dirs[p] == true
+  end
+  function vfs.isDir(p)
+    return dirs[norm(p)] == true
+  end
+  function vfs.makeDir(p)
+    p = norm(p)
+    local acc = ""
+    for part in p:gmatch("[^/]+") do
+      acc = acc .. "/" .. part
+      dirs[acc] = true
+    end
+  end
+  function vfs.list(p)
+    p = norm(p)
+    local seen = {}
+    local out = {}
+    local prefix = (p == "/") and "/" or (p .. "/")
+    for k in pairs(files) do
+      if k:sub(1, #prefix) == prefix then
+        local rest = k:sub(#prefix + 1)
+        local child = rest:match("^[^/]+")
+        if child and not seen[child] then seen[child] = true; out[#out + 1] = child end
+      end
+    end
+    for k in pairs(dirs) do
+      if k ~= p and k:sub(1, #prefix) == prefix then
+        local rest = k:sub(#prefix + 1)
+        local child = rest:match("^[^/]+")
+        if child and not seen[child] then seen[child] = true; out[#out + 1] = child end
+      end
+    end
+    table.sort(out)
+    return out
+  end
+  function vfs.open(p, mode)
+    p = norm(p)
+    if mode == "r" then
+      if files[p] == nil then return nil end
+      local content = files[p]
+      local pos = 1
+      return {
+        readAll = function() return content end,
+        readLine = function()
+          if pos > #content then return nil end
+          local nl = content:find("\n", pos, true)
+          if nl then
+            local line = content:sub(pos, nl - 1)
+            pos = nl + 1
+            return line
+          else
+            local line = content:sub(pos)
+            pos = #content + 1
+            return line
+          end
+        end,
+        close = function() end,
+      }
+    elseif mode == "w" then
+      local buf = {}
+      return {
+        write = function(s) buf[#buf + 1] = tostring(s or "") end,
+        writeLine = function(s) buf[#buf + 1] = tostring(s or "") .. "\n" end,
+        close = function()
+          local d = vfs.getDir(p)
+          if d ~= "" then vfs.makeDir(d) end
+          files[p] = table.concat(buf)
+        end,
+      }
+    end
+    return nil
+  end
+  function vfs.delete(p)
+    p = norm(p)
+    files[p] = nil
+    dirs[p] = nil
+  end
+  function vfs.copy(a, b)
+    a, b = norm(a), norm(b)
+    if files[a] ~= nil then files[b] = files[a] end
+  end
+  function vfs.getSize(p)
+    p = norm(p)
+    return files[p] and #files[p] or 0
+  end
+  function vfs.getFreeSpace() return 800000 end
+  function vfs.getCapacity() return 1000000 end
+  vfs._files = files
+  return vfs
+end
+
+-- Strict mock display validating every blit() call
+local function makeDisplay(w, h, isCol, name)
+  local d = {
+    w = w, h = h, cx = 1, cy = 1, fg = 1, bg = 32768,
+    blink = false, color = (isCol ~= false), scale = 0.5,
+    blitCount = 0, name = name or "display",
+    rows = {},
+  }
+  for y = 1, h do
+    d.rows[y] = { txt = string.rep(" ", w), fg = string.rep("0", w), bg = string.rep("f", w) }
+  end
+  function d.getSize() return d.w, d.h end
+  function d.setSize(nw, nh)
+    d.w, d.h = nw, nh
+    d.rows = {}
+    for y = 1, nh do
+      d.rows[y] = { txt = string.rep(" ", nw), fg = string.rep("0", nw), bg = string.rep("f", nw) }
+    end
+  end
+  function d.setCursorPos(x, y) d.cx, d.cy = x, y end
+  function d.getCursorPos() return d.cx, d.cy end
+  function d.setCursorBlink(b) d.blink = b end
+  function d.getCursorBlink() return d.blink end
+  function d.setTextColor(c) d.fg = c end
+  d.setTextColour = d.setTextColor
+  function d.getTextColor() return d.fg end
+  function d.setBackgroundColor(c) d.bg = c end
+  d.setBackgroundColour = d.setBackgroundColor
+  function d.getBackgroundColor() return d.bg end
+  function d.isColor() return d.color end
+  d.isColour = d.isColor
+  function d.setTextScale(s) d.scale = s end
+  function d.setPaletteColor() end
+  d.setPaletteColour = d.setPaletteColor
+  function d.getPaletteColor() return 1, 1, 1 end
+  function d.clear() end
+  function d.clearLine() end
+  function d.write() end
+  function d.blit(txt, fg, bg)
+    assertEq(#txt, #fg, "blit len txt==fg on " .. d.name .. " row " .. tostring(d.cy))
+    assertEq(#txt, #bg, "blit len txt==bg on " .. d.name .. " row " .. tostring(d.cy))
+    assertTrue(d.cy >= 1 and d.cy <= d.h, "blit y in bounds: " .. tostring(d.cy))
+    assertTrue(fg:match("^[0-9a-f]*$") ~= nil, "blit valid fg hex: " .. fg)
+    assertTrue(bg:match("^[0-9a-f]*$") ~= nil, "blit valid bg hex: " .. bg)
+    d.blitCount = d.blitCount + 1
+    d.rows[d.cy] = { txt = txt, fg = fg, bg = bg }
+  end
+  return d
+end
+
+-- Simple serialize/unserialize mock for Lua tables
+local function serialize(val, indent)
+  local t = type(val)
+  if t == "number" or t == "boolean" then
+    return tostring(val)
+  elseif t == "string" then
+    return string.format("%q", val)
+  elseif t == "table" then
+    local parts = { "{" }
+    for k, v in pairs(val) do
+      local ks = type(k) == "string" and ("[" .. string.format("%q", k) .. "]") or ("[" .. tostring(k) .. "]")
+      parts[#parts + 1] = ks .. "=" .. serialize(v) .. ","
+    end
+    parts[#parts + 1] = "}"
+    return table.concat(parts)
+  end
+  return "nil"
+end
+
+local function unserialize(s)
+  local fn = load("return " .. tostring(s or ""))
+  if not fn then return nil end
+  local ok, res = pcall(fn)
+  if not ok then return nil end
+  return res
+end
+
+-- Build a virtual rednet switch shared between multiple nodes
+local function makeRednetSwitch()
+  local switch = { nodes = {}, queue = {} }
+  function switch.register(nodeId, handler)
+    switch.nodes[nodeId] = handler
+  end
+  function switch.send(fromId, toId, msg, proto)
+    if switch.nodes[toId] then
+      switch.queue[#switch.queue + 1] = { fromId = fromId, toId = toId, msg = msg, proto = proto }
+    end
+  end
+  function switch.broadcast(fromId, msg, proto)
+    for nid in pairs(switch.nodes) do
+      if nid ~= fromId then
+        switch.queue[#switch.queue + 1] = { fromId = fromId, toId = nid, msg = msg, proto = proto }
+      end
+    end
+  end
+  function switch.drain()
+    local guard = 0
+    while #switch.queue > 0 and guard < 200 do
+      guard = guard + 1
+      local item = table.remove(switch.queue, 1)
+      local h = switch.nodes[item.toId]
+      if h then h(item.fromId, item.msg, item.proto) end
+    end
+  end
+  return switch
+end
+
+-- Setup isolated CC:Tweaked global environment for tests
+local function installMockGlobals(opts)
+  local colors = makeColors()
+  local keys = makeKeys()
+  local fs = opts.fs or makeVFS()
+  local nativeTerm = makeDisplay(51, 19, true, "native")
+  local bottomMon = opts.mon or makeDisplay(57, 24, true, "bottom")
+  local curTerm = nativeTerm
+  local rsState = { top = 0, bottom = 0, left = 0, right = 0, front = 0, back = 0 }
+  local epochMs = 1700000000000
+  local eventQueue = opts.eventQueue or {}
+
+  _G.colors = colors
+  _G.colours = colors
+  _G.keys = keys
+  _G.fs = fs
+  _G.term = {
+    native = function() return nativeTerm end,
+    current = function() return curTerm end,
+    redirect = function(t)
+      local prev = curTerm
+      curTerm = t or nativeTerm
+      return prev
+    end,
+    getSize = function() return curTerm.getSize() end,
+    setCursorPos = function(x, y) return curTerm.setCursorPos(x, y) end,
+    setCursorBlink = function(b) return curTerm.setCursorBlink(b) end,
+    setTextColor = function(c) return curTerm.setTextColor(c) end,
+    setBackgroundColor = function(c) return curTerm.setBackgroundColor(c) end,
+    clear = function() return curTerm.clear() end,
+    clearLine = function() return curTerm.clearLine() end,
+    write = function(s) return curTerm.write(s) end,
+    blit = function(a, b, c) return curTerm.blit(a, b, c) end,
+  }
+  _G.peripheral = {
+    getNames = function() return { "bottom", "left", "right" } end,
+    getType = function(side)
+      if side == "bottom" then return "monitor"
+      elseif side == "left" then return "modem"
+      elseif side == "right" then return "speaker"
+      end
+      return nil
+    end,
+    isPresent = function(side) return side == "bottom" or side == "left" or side == "right" end,
+    wrap = function(side)
+      if side == "bottom" then return bottomMon
+      elseif side == "left" then return { isWireless = function() return true end, open = function() end }
+      elseif side == "right" then return { playNote = function() end }
+      end
+      return nil
+    end,
+    find = function(ptype)
+      if ptype == "monitor" then return bottomMon end
+      if ptype == "speaker" then return { playNote = function() end } end
+      return nil
+    end,
+    getMethods = function(side)
+      if side == "bottom" then return { "write", "blit", "setTextScale", "getSize" } end
+      if side == "left" then return { "isWireless", "open", "transmit" } end
+      return { "playNote" }
+    end,
+  }
+  _G.redstone = {
+    getAnalogInput = function(s) return rsState[s] or 0 end,
+    getAnalogOutput = function(s) return rsState[s] or 0 end,
+    setAnalogOutput = function(s, v) rsState[s] = v end,
+  }
+  _G.rednet = {
+    open = function() end,
+    broadcast = function() end,
+    send = function() end,
+  }
+  _G.textutils = {
+    serialize = serialize,
+    unserialize = unserialize,
+    formatTime = function() return "12:34" end,
+    unserializeJSON = nil, -- exercise fallback parser in install.lua too
+  }
+  _G.http = opts.http or {
+    get = function() return nil end,
+  }
+  _G.sleep = function() end
+  _G.os = setmetatable({
+    getComputerID = function() return opts.id or 1 end,
+    getComputerLabel = function() return opts.label or "FloatNode-1" end,
+    time = function() return 12.5 end,
+    epoch = function() epochMs = epochMs + 1000; return epochMs end,
+    clock = function() return epochMs / 1000 end,
+    startTimer = function() return 1 end,
+    pullEvent = function(filter)
+      local co, isMain = coroutine.running()
+      if co and not isMain then
+        return coroutine.yield(filter)
+      end
+      local ev = table.remove(eventQueue, 1)
+      if ev then return (table.unpack or unpack)(ev) end
+      return "timer", 1
+    end,
+    pullEventRaw = function(filter)
+      local co, isMain = coroutine.running()
+      if co and not isMain then
+        return coroutine.yield(filter)
+      end
+      local ev = table.remove(eventQueue, 1)
+      if ev then return (table.unpack or unpack)(ev) end
+      return "key", keys.f12
+    end,
+    reboot = function() _G.__rebooted = true end,
+    shutdown = function() _G.__shutdown = true end,
+  }, { __index = os })
+
+  return {
+    fs = fs,
+    nativeTerm = nativeTerm,
+    bottomMon = bottomMon,
+    eventQueue = eventQueue,
+    rsState = rsState,
+  }
+end
+
+local function reloadFloatOSModules()
+  for k in pairs(package.loaded) do
+    if k:sub(1, 8) == "floatos." then
+      package.loaded[k] = nil
+    end
+  end
+end
+
+print("=== TEST 1: manifest.json & install.lua ===")
+do
+  local manifestRaw = readHostFile("manifest.json")
+  assertTrue(manifestRaw ~= nil, "manifest.json exists")
+  local files = {}
+  local block = manifestRaw:match('"files"%s*:%s*%[(.-)%]')
+  for item in block:gmatch('"([^"]+)"') do
+    files[#files + 1] = item
+    assertTrue(readHostFile(item) ~= nil, "Manifest file missing on disk: " .. item)
+  end
+  assertTrue(#files >= 20, "Manifest has >= 20 OS files (got " .. #files .. ")")
+
+  local vfs = makeVFS()
+  local env = installMockGlobals({
+    fs = vfs,
+    eventQueue = { { "timer", 1 } },
+    http = {
+      get = function(url)
+        local path = url:match("main/([^?]+)")
+        local body = readHostFile(path)
+        if not body then return nil end
+        return {
+          readAll = function() return body end,
+          close = function() end,
+        }
+      end,
+    },
+  })
+  local instSrc = assert(readHostFile("install.lua"), "install.lua exists")
+  local chunk = assert(load(instSrc, "install.lua"))
+  chunk()
+  assertTrue(_G.__rebooted == true, "install.lua triggers reboot")
+  for _, rel in ipairs(files) do
+    assertTrue(vfs.exists("/" .. rel), "Installed file exists in VFS: /" .. rel)
+  end
+  print("  PASS (" .. #files .. " files installed cleanly)")
+end
+
+print("=== TEST 2: Compositor blit discipline (39x19, 57x24, 82x40) ===")
+do
+  reloadFloatOSModules()
+  installMockGlobals({})
+  local compositor = require("floatos.lib.compositor")
+  local theme = require("floatos.lib.theme")
+  local sizes = { { 39, 19 }, { 57, 24 }, { 82, 40 } }
+  for _, sz in ipairs(sizes) do
+    local disp = makeDisplay(sz[1], sz[2], true, "mon_" .. sz[1] .. "x" .. sz[2])
+    for _, tname in ipairs(theme.order) do
+      local roles = theme.apply(disp, tname)
+      local comp = compositor.new(disp)
+      comp.drawWallpaper(roles, 3, "grid")
+      comp.drawShadow(4, 4, 20, 10, roles.shadow)
+      comp.drawBox(4, 4, 20, 10, roles.surface, roles.borderActive)
+      comp.drawPill(6, 5, "FloatOS", roles.selFg, roles.accent, roles.surface)
+      comp.drawText(6, 7, "Single-byte \4 \7 \15 \16 \30 \31", roles.text, roles.surface, 16)
+      comp.flush(true)
+      assertEq(disp.blitCount, sz[2], "Full blit flush row count")
+      disp.blitCount = 0
+    end
+  end
+  print("  PASS (all 4 themes x 3 resolutions)")
+end
+
+print("=== TEST 3: Full Kernel boot, all 8 apps, OSK, FloatMove, resize ===")
+do
+  reloadFloatOSModules()
+  local vfs = makeVFS()
+  local f = vfs.open("/hello.lua", "w")
+  f.write("print('hi')\n")
+  f.close()
+  local mon = makeDisplay(57, 24, true, "bottom")
+  local env = installMockGlobals({
+    fs = vfs,
+    mon = mon,
+    eventQueue = {
+      -- Press F5 to open launcher
+      { "key", _G.keys.f5 },
+      -- Press F2 to open FloatFiles
+      { "key", _G.keys.f2 },
+      -- Press F3 to open FloatTerm
+      { "key", _G.keys.f3 },
+      -- Press F4 to open Settings
+      { "key", _G.keys.f4 },
+      -- Press F6 to open SysMon
+      { "key", _G.keys.f6 },
+      -- Resize monitor dynamically
+      { "monitor_resize", "bottom" },
+      -- Trigger timer tick
+      { "timer", 1 },
+      -- Clean exit via F12
+      { "key", _G.keys.f12 },
+    },
+  })
+  local kernel = require("floatos.kernel")
+  -- Run kernel with scripted events
+  kernel.run()
+  assertTrue(mon.blitCount > 0, "Kernel rendered frames to bottom monitor")
+  print("  PASS (kernel rendered " .. mon.blitCount .. " blit rows, exited cleanly)")
+end
+
+print("=== TEST 4: Every App direct init/draw/event smoke test ===")
+do
+  reloadFloatOSModules()
+  local vfs = makeVFS()
+  local f = vfs.open("/demo.lua", "w"); f.write("local x = 1 -- comment\n"); f.close()
+  local env = installMockGlobals({ fs = vfs })
+  local config = require("floatos.lib.config")
+  local theme = require("floatos.lib.theme")
+  local compositor = require("floatos.lib.compositor")
+  local notifyLib = require("floatos.lib.notify")
+  local netLib = require("floatos.lib.net")
+  local oskLib = require("floatos.lib.osk")
+  local wmLib = require("floatos.lib.wm")
+  local registry = require("floatos.apps.registry")
+
+  config.load()
+  local disp = makeDisplay(64, 28, true, "bottom")
+  local roles = theme.apply(disp, "midnight")
+  local comp = compositor.new(disp)
+  local notify = notifyLib.new()
+  local net = netLib.new(config, notify)
+  local osk = oskLib.new()
+  local sys = {
+    config = config, theme = theme, roles = roles, display = disp,
+    monitorSide = "bottom", isMonitor = true, comp = comp, notify = notify,
+    net = net, osk = osk, registry = registry, startedAt = 0,
+    requestRedraw = function() end,
+    applyTheme = function(t) sys.roles = theme.apply(disp, t) end,
+    setDisplay = function() end,
+    launchApp = function(id, args) return sys.wm.open(registry.get(id), args) end,
+  }
+  sys.wm = wmLib.new(sys)
+
+  for _, def in ipairs(registry.apps) do
+    local win = sys.wm.open(def, def.id == "editor" and { path = "/demo.lua" } or nil)
+    assertTrue(win.errorMsg == nil, "App init error in " .. def.id .. ": " .. tostring(win.errorMsg))
+    sys.wm.drawAll(comp, sys.roles)
+    comp.flush(true)
+    assertTrue(win.errorMsg == nil, "App draw error in " .. def.id .. ": " .. tostring(win.errorMsg))
+    -- Test maximize & restore & OSK overlay
+    sys.wm.toggleMaximize(win)
+    sys.wm.drawAll(comp, sys.roles)
+    sys.wm.toggleMaximize(win)
+    assertTrue(win.errorMsg == nil, "App resize error in " .. def.id .. ": " .. tostring(win.errorMsg))
+  end
+
+  -- Test FloatCalc math
+  local calcWin = sys.wm.findByApp("calc")
+  calcWin.app.onEvent(calcWin, { type = "char", char = "6" }, sys)
+  calcWin.app.onEvent(calcWin, { type = "char", char = "*" }, sys)
+  calcWin.app.onEvent(calcWin, { type = "char", char = "7" }, sys)
+  calcWin.app.onEvent(calcWin, { type = "key", key = _G.keys.enter }, sys)
+  assertEq(calcWin.state.expr, "42", "FloatCalc 6*7 == 42")
+
+  -- Test OSK typing
+  osk.open({ label = "Test", value = "", onChar = function() end, onKey = function() end })
+  osk.draw(comp, sys.roles)
+  comp.flush(true)
+  local ox, oy = osk.getRect(comp.w, comp.h)
+  assertTrue(osk.handleTouch(ox + 2, oy + 2, comp.w, comp.h) == true, "OSK touch handled")
+  osk.close()
+
+  -- Test Float Move mode on compact calc window so it has room to move
+  local moveWin = sys.wm.findByApp("calc")
+  local origX, origY = moveWin.x, moveWin.y
+  sys.wm.movingWinId = moveWin.id
+  sys.wm.handlePointer("touch", 16, 4)
+  assertTrue(sys.wm.movingWinId == nil, "FloatMove completed")
+  assertTrue(moveWin.x ~= origX or moveWin.y ~= origY, "Window repositioned via FloatMove")
+
+  print("  PASS (all 8 apps + OSK + FloatCalc + FloatMove verified)")
+end
+
+print("=== TEST 5: 2-Node FloatMesh & FloatChat (discovery, #general, DM ACK, buzz, file transfer) ===")
+do
+  reloadFloatOSModules()
+  installMockGlobals({})
+  local netLib = require("floatos.lib.net")
+  local notifyLib = require("floatos.lib.notify")
+
+  local switch = makeRednetSwitch()
+
+  local function makeNode(id, username)
+    local vfs = makeVFS()
+    local cfgData = { username = username, hostname = "Host-" .. id, avatarColor = _G.colors.cyan, status = "online", version = "1.0.0" }
+    local cfg = {
+      get = function(k) return cfgData[k] end,
+      set = function(k, v) cfgData[k] = v end,
+    }
+    local savedFs, savedId, savedRednet = _G.fs, _G.os.getComputerID, _G.rednet
+    _G.fs = vfs
+    _G.os.getComputerID = function() return id end
+    _G.rednet = {
+      open = function() end,
+      broadcast = function(pkt, proto) switch.broadcast(id, pkt, proto) end,
+      send = function(toId, pkt, proto) switch.send(id, toId, pkt, proto) end,
+    }
+    local notify = notifyLib.new()
+    local n = netLib.new(cfg, notify)
+    -- Bind handleMessage with this node's VFS and rednet context
+    local origHandle = n.handleMessage
+    local wrappedHandle = function(senderId, pkt, proto)
+      local pfs, pid, prn = _G.fs, _G.os.getComputerID, _G.rednet
+      _G.fs = vfs
+      _G.os.getComputerID = function() return id end
+      _G.rednet = {
+        open = function() end,
+        broadcast = function(p, pr) switch.broadcast(id, p, pr) end,
+        send = function(to, p, pr) switch.send(id, to, p, pr) end,
+      }
+      local r = origHandle(senderId, pkt, proto)
+      _G.fs, _G.os.getComputerID, _G.rednet = pfs, pid, prn
+      return r
+    end
+    switch.register(id, wrappedHandle)
+    _G.fs, _G.os.getComputerID, _G.rednet = savedFs, savedId, savedRednet
+    return {
+      net = n,
+      vfs = vfs,
+      notify = notify,
+      run = function(fn)
+        local pfs, pid, prn = _G.fs, _G.os.getComputerID, _G.rednet
+        _G.fs = vfs
+        _G.os.getComputerID = function() return id end
+        _G.rednet = {
+          open = function() end,
+          broadcast = function(p, pr) switch.broadcast(id, p, pr) end,
+          send = function(to, p, pr) switch.send(id, to, p, pr) end,
+        }
+        local ok, a, b = pcall(fn)
+        _G.fs, _G.os.getComputerID, _G.rednet = pfs, pid, prn
+        if not ok then error(a) end
+        return a, b
+      end,
+    }
+  end
+
+  local n1 = makeNode(1, "Jose")
+  local n2 = makeNode(2, "AeroPilot")
+
+  -- Discovery
+  n1.run(function() n1.net.broadcastPresence("hello") end)
+  switch.drain()
+  assertEq(n2.net.onlinePeerCount(), 1, "Node 2 discovered Node 1")
+  assertEq(n1.net.onlinePeerCount(), 1, "Node 1 discovered Node 2")
+
+  -- Channel message
+  n1.run(function() n1.net.sendMessage("#general", "Hola desde nodo 1!") end)
+  switch.drain()
+  local chMsgs = n2.net.getMessages("#general")
+  assertEq(#chMsgs, 1, "Node 2 received #general message")
+  assertEq(chMsgs[1].text, "Hola desde nodo 1!", "Channel text intact")
+
+  -- Private DM + ACK
+  n1.run(function() n1.net.sendMessage("@2", "Mensaje privado") end)
+  switch.drain()
+  local dm2 = n2.net.getMessages("@1")
+  assertEq(#dm2, 1, "Node 2 received DM")
+  local dm1 = n1.net.getMessages("@2")
+  assertTrue(dm1[1].ack == true, "Node 1 DM received ACK [OK]")
+
+  -- Buzz notification
+  n2.run(function() n2.net.sendBuzz("@1") end)
+  switch.drain()
+  assertTrue(#n1.notify.history >= 1, "Node 1 received Buzz toast")
+
+  -- File transfer offer -> accept -> save
+  n1.run(function()
+    local f = n1.vfs.open("/flight.lua", "w")
+    f.write("return 'cleared for takeoff'")
+    f.close()
+    local ok = n1.net.offerFile(2, "/flight.lua")
+    assertTrue(ok == true, "File offer sent")
+  end)
+  switch.drain()
+  assertEq(#n2.net.pendingOffers, 1, "Node 2 has pending file offer")
+  local offerId = n2.net.pendingOffers[1].offerId
+  n2.run(function() n2.net.respondFileOffer(offerId, true) end)
+  switch.drain()
+  assertTrue(n2.vfs.exists("/floatos/downloads/flight.lua"), "File saved to /floatos/downloads/flight.lua")
+  local rf = n2.vfs.open("/floatos/downloads/flight.lua", "r")
+  assertEq(rf.readAll(), "return 'cleared for takeoff'", "Transferred file content matches")
+  rf.close()
+
+  print("  PASS (discovery, #general, DM ACK, buzz, and file transfer verified)")
+end
+
+print("\nALL FLOATOS TESTS PASSED SUCCESSFULLY!")

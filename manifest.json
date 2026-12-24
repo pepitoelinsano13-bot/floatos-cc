@@ -1,0 +1,29 @@
+{
+  "name": "FloatOS",
+  "version": "1.0.0",
+  "repo": "pepitoelinsano13-bot/floatos-cc",
+  "branch": "main",
+  "files": [
+    "startup.lua",
+    "floatos/boot.lua",
+    "floatos/kernel.lua",
+    "floatos/lib/config.lua",
+    "floatos/lib/theme.lua",
+    "floatos/lib/compositor.lua",
+    "floatos/lib/ui.lua",
+    "floatos/lib/osk.lua",
+    "floatos/lib/notify.lua",
+    "floatos/lib/net.lua",
+    "floatos/lib/wm.lua",
+    "floatos/apps/registry.lua",
+    "floatos/apps/launcher.lua",
+    "floatos/apps/chat.lua",
+    "floatos/apps/files.lua",
+    "floatos/apps/terminal.lua",
+    "floatos/apps/editor.lua",
+    "floatos/apps/hardware.lua",
+    "floatos/apps/sysmon.lua",
+    "floatos/apps/calc.lua",
+    "floatos/apps/settings.lua"
+  ]
+}
