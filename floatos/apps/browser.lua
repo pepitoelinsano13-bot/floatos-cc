@@ -461,10 +461,12 @@ function browser.onEvent(win, ev, sys)
     st.scroll = math.max(0, st.scroll + (ev.param or 0) * 3)
     return
   elseif ev.type == "char" then
-    if st.editingAddr then
-      if st.addrInput == HOME_URL then st.addrInput = "" end
-      st.addrInput = st.addrInput .. ev.char
+    if not st.editingAddr then
+      st.editingAddr = true
+      st.addrInput = ""
     end
+    if st.addrInput == HOME_URL then st.addrInput = "" end
+    st.addrInput = st.addrInput .. ev.char
     return
   elseif ev.type == "paste" then
     if st.editingAddr then

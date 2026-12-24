@@ -36,15 +36,28 @@ local function makeColors()
   return c
 end
 
--- Build CC:Tweaked keys table
+-- Build CC:Tweaked 1.122.0 GLFW keys table
 local function makeKeys()
-  return {
-    f1 = 59, f2 = 60, f3 = 61, f4 = 62, f5 = 63, f6 = 64, f7 = 65, f8 = 66, f9 = 67, f12 = 88,
-    backspace = 14, enter = 28, tab = 15, delete = 211, escape = 1,
-    left = 203, right = 205, up = 200, down = 208,
-    home = 199, ["end"] = 207, pageUp = 201, pageDown = 209,
-    c = 46,
+  local k = {
+    space = 32, apostrophe = 39, comma = 44, minus = 45, period = 46, slash = 47,
+    zero = 48, one = 49, two = 50, three = 51, four = 52,
+    five = 53, six = 54, seven = 55, eight = 56, nine = 57,
+    semicolon = 59, equals = 61,
+    leftBracket = 91, backslash = 92, rightBracket = 93, grave = 96,
+    enter = 257, tab = 258, backspace = 259, insert = 260, delete = 261,
+    right = 262, left = 263, down = 264, up = 265,
+    pageUp = 266, pageDown = 267, home = 268, ["end"] = 269,
+    capsLock = 280, escape = 256,
+    f1 = 290, f2 = 291, f3 = 292, f4 = 293, f5 = 294,
+    f6 = 295, f7 = 296, f8 = 297, f9 = 298, f10 = 299, f11 = 300, f12 = 301,
+    numPadEnter = 335,
+    leftShift = 340, leftCtrl = 341, leftAlt = 342,
+    rightShift = 344, rightCtrl = 345, rightAlt = 346,
   }
+  for c = 65, 90 do
+    k[string.char(c + 32)] = c
+  end
+  return k
 end
 
 -- In-memory virtual filesystem mimicking CC:Tweaked fs API
@@ -1239,6 +1252,132 @@ do
   _G.peripheral.wrap = oldWrap
   package.loaded["cc.audio.dfpwm"] = nil
   print("  PASS (search, prepare, teletext blit, DFPWM speaker audio, direct .dfpwm mode)")
+end
+
+print("\n=== TEST 10: Create Aeronautics Linked Typewriter (key -> char, Shift, dedup, OSK mute) ===")
+do
+  reloadFloatOSModules()
+  local vfs = makeVFS()
+  installMockGlobals({ fs = vfs })
+
+  local pressed = {}
+  local mockTW = {
+    getPressedKeyCodes = function()
+      local out = {}
+      for _, v in ipairs(pressed) do out[#out + 1] = v end
+      return out
+    end,
+  }
+  local oldGetNames, oldGetType, oldWrap = _G.peripheral.getNames, _G.peripheral.getType, _G.peripheral.wrap
+  _G.peripheral.getNames = function() return { "bottom", "left", "right", "top" } end
+  _G.peripheral.getType = function(side)
+    if side == "top" then return "linked_typewriter" end
+    return oldGetType(side)
+  end
+  _G.peripheral.wrap = function(side)
+    if side == "top" then return mockTW end
+    return oldWrap(side)
+  end
+
+  local twLib = require("floatos.lib.typewriter")
+  local oskLib = require("floatos.lib.osk")
+  local tw = twLib.new()
+  assertTrue(tw.hasTypewriter() == true, "Detected linked_typewriter on top")
+  assertEq(tw.primarySide(), "top", "Primary typewriter side is top")
+
+  -- 1. Held lowercase letter 'h' (72) within same 80ms window
+  local fixedMs = 1700000000000
+  local savedEpoch = _G.os.epoch
+  _G.os.epoch = function() return fixedMs end
+  pressed = { 72 }
+  local k, ch = tw.onKey(72)
+  assertEq(k, 72, "Key h preserved")
+  assertEq(ch, "h", "Synthesized lowercase 'h'")
+  fixedMs = fixedMs + 20 -- 20ms later, still within 80ms suppress window
+  assertTrue(tw.onRealChar("h") == false, "Suppressed duplicate real 'h' within window")
+  _G.os.epoch = savedEpoch
+  pressed = {}
+  tw.onKeyUp(72)
+
+  -- 2. Shift + 'i' (340 + 73) -> 'I'
+  tw.onKey(340)
+  pressed = { 340, 73 }
+  _, ch = tw.onKey(73)
+  assertEq(ch, "I", "Shift + i synthesized uppercase 'I'")
+  pressed = { 340 }
+  tw.onKeyUp(73)
+
+  -- 3. Shift + '1' (340 + 49) -> '!'
+  pressed = { 340, 49 }
+  _, ch = tw.onKey(49)
+  assertEq(ch, "!", "Shift + 1 synthesized '!'")
+  pressed = {}
+  tw.onKeyUp(49)
+  tw.onKeyUp(340)
+
+  -- 4. numPadEnter (335) normalized to enter (257)
+  local nk = tw.onKey(335)
+  assertEq(nk, 257, "numPadEnter normalized to enter")
+
+  -- 5. Ultra-fast tap (not in getPressedKeyCodes, no real char follows) -> deferred timer emits char
+  local origStartTimer = _G.os.startTimer
+  _G.os.startTimer = function() return 991 end
+  pressed = {}
+  _, ch = tw.onKey(65) -- 'a'
+  assertTrue(ch == nil, "Deferred fast tap returns nil immediately")
+  local deferred = tw.onTimer(991)
+  assertEq(deferred, "a", "Deferred timer emitted 'a'")
+
+  -- 6. Normal Computer GUI typing (key followed by real 'char') -> cancels deferred, NO duplicate!
+  _G.os.startTimer = function() return 992 end
+  _, ch = tw.onKey(66) -- 'b'
+  assertTrue(ch == nil, "GUI key deferred")
+  assertTrue(tw.onRealChar("b") == true, "Real GUI char allowed through")
+  assertTrue(tw.onTimer(992) == nil, "Deferred synth cancelled after real GUI char")
+  _G.os.startTimer = origStartTimer
+
+  -- 7. OSK auto-suppress when Linked Typewriter connected & oskMuted=true
+  local osk = oskLib.new()
+  osk.setAutoSuppress(function() return tw.hasTypewriter() and tw.oskMuted end)
+  assertTrue(osk.open({ label = "Msg" }) == false, "OSK muted while typewriter active")
+  assertTrue(osk.visible == false, "OSK stayed hidden")
+  tw.oskMuted = false
+  assertTrue(osk.open({ label = "Msg" }) == true, "OSK opens when user unmutes [TW]")
+  assertTrue(osk.visible == true, "OSK visible after unmute")
+
+  -- 8. Verify FloatOS kernel boots and renders [TW] badge with linked_typewriter attached
+  local mon = makeDisplay(64, 28, true, "bottom")
+  installMockGlobals({
+    fs = vfs,
+    mon = mon,
+    eventQueue = {
+      { "key", _G.keys.f12 },
+    },
+  })
+  local tGetType, tWrap = _G.peripheral.getType, _G.peripheral.wrap
+  _G.peripheral.getNames = function() return { "bottom", "left", "right", "top" } end
+  _G.peripheral.getType = function(side)
+    if side == "top" then return "linked_typewriter" end
+    return tGetType(side)
+  end
+  _G.peripheral.wrap = function(side)
+    if side == "top" then return mockTW end
+    return tWrap(side)
+  end
+  reloadFloatOSModules()
+  local kernel = require("floatos.kernel")
+  kernel.run()
+  local foundTW = false
+  for y = 1, 2 do
+    if mon.rows[y] and mon.rows[y].txt:find("TW", 1, true) then
+      foundTW = true
+      break
+    end
+  end
+  assertTrue(foundTW, "Top bar displayed [TW] Linked Typewriter pill")
+
+  _G.peripheral.getNames, _G.peripheral.getType, _G.peripheral.wrap = oldGetNames, oldGetType, oldWrap
+  print("  PASS (linked_typewriter detect, Shift/symbol synth, numPadEnter, dedup, OSK mute, [TW] badge)")
 end
 
 print("\nALL FLOATOS TESTS PASSED SUCCESSFULLY!")

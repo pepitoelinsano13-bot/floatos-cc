@@ -9,6 +9,7 @@ local oskLib = require("floatos.lib.osk")
 local notifyLib = require("floatos.lib.notify")
 local netLib = require("floatos.lib.net")
 local wmLib = require("floatos.lib.wm")
+local typewriterLib = require("floatos.lib.typewriter")
 local registry = require("floatos.apps.registry")
 local launcher = require("floatos.apps.launcher")
 
@@ -97,7 +98,9 @@ local function drawCompanionConsole(sys)
   line(13, "F1:Chat F2:Files F3:Term F4:Prefs", colors.lightGray)
   line(14, "F5:Apps F6:Mon F7:Web F8:Prt F9:YT", colors.lightGray)
   line(15, "F12:Exit to CraftOS", colors.lightGray)
-  if #sys.net.pendingOffers > 0 then
+  if sys.tw and sys.tw.hasTypewriter() then
+    line(16, "Typewriter: " .. tostring(sys.tw.primarySide()) .. (sys.tw.oskMuted and " (OSK off)" or " (OSK on)"), colors.lime)
+  elseif #sys.net.pendingOffers > 0 then
     line(16, "Incoming file: " .. sys.net.pendingOffers[1].name, colors.orange)
   end
   line(nh, "Touch monitor or type here...", colors.gray)
@@ -151,6 +154,14 @@ local function drawTopBar(comp, roles, sys, hm)
     local netCol = sys.net.hasModem() and roles.success or roles.warning
     local nW = #netLabel + 2
     ui.drawButton(comp, hm, "bar_net", rx - nW + 1, 1, nW, netLabel, netCol, roles.surfaceAlt)
+    rx = rx - nW - 1
+  end
+
+  -- Linked Typewriter indicator pill (tap to toggle on-screen keyboard)
+  if sys.tw and sys.tw.hasTypewriter() and rx - 4 > midX then
+    local twFg = sys.tw.oskMuted and colors.black or roles.selFg
+    local twBg = sys.tw.oskMuted and roles.success or roles.accent
+    ui.drawButton(comp, hm, "bar_tw", rx - 3, 1, 4, "TW", twFg, twBg)
   end
 end
 
@@ -285,6 +296,7 @@ function kernel.run()
   notify.soundEnabled = config.get("soundAlerts") ~= false
   local net = netLib.new(config, notify)
   local osk = oskLib.new()
+  local tw = typewriterLib.new()
 
   local sys = {
     config = config,
@@ -297,6 +309,7 @@ function kernel.run()
     notify = notify,
     net = net,
     osk = osk,
+    tw = tw,
     registry = registry,
     running = true,
     exitMode = "shell", -- "shell", "reboot", "shutdown"
@@ -313,6 +326,10 @@ function kernel.run()
 
   local wm = wmLib.new(sys)
   sys.wm = wm
+
+  osk.setAutoSuppress(function()
+    return sys.tw and sys.tw.hasTypewriter() and sys.tw.oskMuted
+  end)
 
   function sys.requestRedraw()
     sys.dirty = true
@@ -418,7 +435,13 @@ function kernel.run()
         wm.dispatchGlobalEvent({ type = "timer", tick = sys.tick })
         timerId = os.startTimer(1)
       else
-        wm.dispatchGlobalEvent({ type = "app_timer", timerId = raw[2] })
+        local deferredChar = sys.tw.onTimer(raw[2])
+        if deferredChar then
+          wm.dispatchFocusedEvent({ type = "char", char = deferredChar })
+          sys.dirty = true
+        else
+          wm.dispatchGlobalEvent({ type = "app_timer", timerId = raw[2] })
+        end
       end
 
     elseif evName == "speaker_audio_empty" then
@@ -440,6 +463,7 @@ function kernel.run()
 
     elseif evName == "peripheral" or evName == "peripheral_detach" then
       net.scanModems()
+      sys.tw.scan()
       net.broadcastPresence("hello")
       if evName == "peripheral" and raw[2] == config.get("monitorSide") then
         sys.setDisplay(config.get("monitorSide"), config.get("textScale"))
@@ -532,6 +556,10 @@ function kernel.run()
               sys.powerOpen = false
             elseif bh.id == "bar_net" then
               sys.launchApp("hardware", { tab = "mesh" })
+            elseif bh.id == "bar_tw" then
+              sys.tw.oskMuted = not sys.tw.oskMuted
+              if sys.tw.oskMuted then osk.close() end
+              notify.push("Linked Typewriter", sys.tw.oskMuted and "Touch OSK hidden" or "Touch OSK enabled", { kind = "info", duration = 2 })
             end
             sys.dirty = true
           end
@@ -566,43 +594,49 @@ function kernel.run()
       sys.dirty = true
 
     elseif evName == "key" then
-      local keyCode = raw[2]
-      if keyCode == keys.f1 then
+      local normKey, synthChar = sys.tw.onKey(raw[2])
+      if normKey == keys.f1 then
         sys.launchApp("chat")
-      elseif keyCode == keys.f2 then
+      elseif normKey == keys.f2 then
         sys.launchApp("files")
-      elseif keyCode == keys.f3 then
+      elseif normKey == keys.f3 then
         sys.launchApp("terminal")
-      elseif keyCode == keys.f4 then
+      elseif normKey == keys.f4 then
         sys.launchApp("settings")
-      elseif keyCode == keys.f5 then
+      elseif normKey == keys.f5 then
         sys.launcherOpen = not sys.launcherOpen
         sys.dirty = true
-      elseif keyCode == keys.f6 then
+      elseif normKey == keys.f6 then
         sys.launchApp("sysmon")
-      elseif keyCode == keys.f7 then
+      elseif normKey == keys.f7 then
         sys.launchApp("browser")
-      elseif keyCode == keys.f8 then
+      elseif normKey == keys.f8 then
         sys.launchApp("printer")
-      elseif keyCode == keys.f9 then
+      elseif normKey == keys.f9 then
         sys.launchApp("youtube")
-      elseif keyCode == keys.f12 then
+      elseif normKey == keys.f12 then
         sys.running = false
         sys.exitMode = "shell"
       else
-        wm.dispatchFocusedEvent({ type = "key", key = keyCode, held = raw[3] })
+        wm.dispatchFocusedEvent({ type = "key", key = normKey, held = raw[3] })
+        if synthChar then
+          wm.dispatchFocusedEvent({ type = "char", char = synthChar })
+        end
         sys.dirty = true
       end
 
     elseif evName == "char" then
-      wm.dispatchFocusedEvent({ type = "char", char = raw[2] })
-      sys.dirty = true
+      if sys.tw.onRealChar(raw[2]) then
+        wm.dispatchFocusedEvent({ type = "char", char = raw[2] })
+        sys.dirty = true
+      end
 
     elseif evName == "paste" then
       wm.dispatchFocusedEvent({ type = "paste", text = raw[2] })
       sys.dirty = true
 
     elseif evName == "key_up" then
+      sys.tw.onKeyUp(raw[2])
       wm.dispatchFocusedEvent({ type = "key_up", key = raw[2] })
     end
 

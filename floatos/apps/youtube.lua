@@ -525,7 +525,14 @@ end
 
 function youtube.onEvent(win, ev, sys)
   local st = win.state
-  if ev.type == "char" and st.editing then
+  if ev.type == "char" then
+    if not st.editing then
+      if st.mode == "search" then
+        st.editing = "query"
+      else
+        return
+      end
+    end
     if st.editing == "query" then st.query = st.query .. ev.char
     else st.serverInput = st.serverInput .. ev.char end
     return

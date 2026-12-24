@@ -37,11 +37,19 @@ function osk.new()
     onChar = nil,
     onKey = nil,
     onDone = nil,
+    autoSuppress = nil,
     hm = ui.newHitMap(),
     height = 7,
   }
 
+  function self.setAutoSuppress(fn)
+    self.autoSuppress = fn
+  end
+
   function self.open(opts)
+    if self.autoSuppress and self.autoSuppress() then
+      return false
+    end
     opts = opts or {}
     self.visible = true
     self.label = opts.label or "Input"
@@ -50,6 +58,7 @@ function osk.new()
     self.onChar = opts.onChar
     self.onKey = opts.onKey
     self.onDone = opts.onDone
+    return true
   end
 
   function self.setPreview(val)

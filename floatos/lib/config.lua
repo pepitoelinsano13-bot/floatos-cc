@@ -20,7 +20,7 @@ local function defaultConfig()
     wallpaper = "grid",
     soundAlerts = true,
     clockFormat = "24h",
-    version = "1.3.0",
+    version = "1.4.0",
     tubeServer = "http://127.0.0.1:8765",
     repoOwner = "pepitoelinsano13-bot",
     repoName = "floatos-cc",

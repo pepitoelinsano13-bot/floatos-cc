@@ -5,7 +5,7 @@ Sistema operativo con interfaz de ventanas flotantes estilo *Float OS* disenado 
 - **Monitor principal abajo (`bottom`)**: se vincula automaticamente al monitor conectado debajo de la computadora (con escala `0.5` para maxima densidad).
 - **Consola companera en la computadora**: muestra estado de red, peers, ventana activa y reenvia todo tu teclado fisico al monitor inferior.
 - **FloatMesh / FloatChat**: comunicacion entre multiples sistemas conectados al mismo modem (wired, wireless o ender) con canales (`#general`, `#ops`, personalizados), mensajes privados (`@DM`) con confirmacion `[OK]`, `Buzz` con sonido y transferencia de archivos entre computadoras.
-- **Teclado tactil en pantalla (OSK)** y **modo Float Move** para mover ventanas con `monitor_touch`.
+- **Teclado tactil en pantalla (OSK)**, soporte nativo para **Linked Typewriter** (*Create: Aeronautics* — escribe directo en cualquier app sin abrir la GUI de la PC) y **modo Float Move** para mover ventanas con `monitor_touch`.
 
 ---
 

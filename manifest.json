@@ -1,6 +1,6 @@
 {
   "name": "FloatOS",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "repo": "pepitoelinsano13-bot/floatos-cc",
   "branch": "main",
   "files": [
@@ -15,6 +15,7 @@
     "floatos/lib/notify.lua",
     "floatos/lib/net.lua",
     "floatos/lib/html.lua",
+    "floatos/lib/typewriter.lua",
     "floatos/lib/wm.lua",
     "floatos/apps/registry.lua",
     "floatos/apps/launcher.lua",
