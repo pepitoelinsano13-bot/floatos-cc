@@ -34,7 +34,12 @@ local function spawnShell(win, sys, cmd)
       local env = { shell = shell, multishell = multishell }
       setmetatable(env, { __index = _G })
       if cmd and #cmd > 0 then
-        os.run(env, shellPath, cmd)
+        local parts = {}
+        for tok in string.gmatch(tostring(cmd), "%S+") do
+          parts[#parts + 1] = tok
+        end
+        local unpackFn = table.unpack or unpack
+        os.run(env, shellPath, unpackFn(parts))
       else
         os.run(env, shellPath)
       end

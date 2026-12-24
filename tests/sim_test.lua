@@ -696,4 +696,81 @@ do
   print("  PASS (discovery, #general, DM ACK, buzz, and file transfer verified)")
 end
 
+print("\n=== TEST 6: Strict CC:Tweaked _ENV require sandbox (startup.lua -> boot.lua -> kernel.lua) ===")
+do
+  local vfs = makeVFS()
+  -- Copy FloatOS files into VFS so cc.require-like loader reads them from VFS
+  local manifestRaw = readHostFile("manifest.json")
+  local block = manifestRaw:match('"files"%s*:%s*%[(.-)%]')
+  for item in block:gmatch('"([^"]+)"') do
+    local body = assert(readHostFile(item), "Missing file: " .. item)
+    local wf = vfs.open("/" .. item, "w")
+    wf.write(body)
+    wf.close()
+  end
+
+  local mon = makeDisplay(57, 24, true, "bottom")
+  local evs = {}
+  -- 5 splash steps emit timers; then exit kernel immediately with F12
+  for i = 1, 5 do evs[#evs + 1] = { "timer", 1 } end
+  evs[#evs + 1] = { "key", _G.keys.f12 }
+  installMockGlobals({ fs = vfs, mon = mon, eventQueue = evs })
+
+  -- Strict CC:Tweaked _G: require & package are NOT present in _G!
+  local savedGlobalRequire = _G.require
+  local savedGlobalPackage = _G.package
+  local strictG = setmetatable({
+    dofile = function(path)
+      local rf = vfs.open(path, "r")
+      assertTrue(rf ~= nil, "strict dofile missing: " .. tostring(path))
+      local src = rf.readAll()
+      rf.close()
+      local chunk = assert(load(src, path, "t", strictG))
+      return chunk()
+    end,
+    require = nil,
+    package = nil,
+  }, { __index = function(_, k)
+    if k == "require" or k == "package" then return nil end
+    return _G[k]
+  end })
+
+  -- Build per-program env with require/package ONLY inside startup.lua's env (like cc.require.make)
+  local loadedMods = {}
+  local progPkg = { path = "/?.lua;/?/init.lua", loaded = loadedMods }
+  local progEnv
+  local function progRequire(name)
+    if loadedMods[name] ~= nil then return loadedMods[name] end
+    local rel = "/" .. name:gsub("%.", "/") .. ".lua"
+    local rf = vfs.open(rel, "r")
+    if not rf then error("module '" .. name .. "' not found (" .. rel .. ")", 2) end
+    local src = rf.readAll()
+    rf.close()
+    -- Real CC:Tweaked cc.require calls loadfile(sPath, nil, env), passing progEnv!
+    local fn = assert(load(src, rel, "t", progEnv))
+    local res = fn(name)
+    if res == nil then res = true end
+    loadedMods[name] = res
+    return res
+  end
+  progEnv = setmetatable({
+    require = progRequire,
+    package = progPkg,
+    dofile = strictG.dofile,
+  }, { __index = strictG })
+
+  local startupRF = assert(vfs.open("/startup.lua", "r"))
+  local startupSrc = startupRF.readAll()
+  startupRF.close()
+  local startupFn = assert(load(startupSrc, "/startup.lua", "t", progEnv))
+  startupFn()
+
+  -- Restore LuaJIT globals
+  _G.require = savedGlobalRequire
+  _G.package = savedGlobalPackage
+
+  assertTrue(mon.blitCount > 0, "Strict startup.lua -> boot.lua -> kernel.lua rendered to bottom monitor")
+  print("  PASS (startup.lua boots cleanly with require/package ONLY in _ENV, rendered " .. mon.blitCount .. " blit rows)")
+end
+
 print("\nALL FLOATOS TESTS PASSED SUCCESSFULLY!")
