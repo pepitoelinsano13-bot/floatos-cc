@@ -138,7 +138,25 @@ if free < 120000 then
   return
 end
 
-drawUI("Fetching manifest.json...", 0.05, REPO_OWNER .. "/" .. REPO_NAME)
+local function resolveRawBase()
+  local apiUrl = "https://api.github.com/repos/" .. REPO_OWNER .. "/" .. REPO_NAME .. "/commits/" .. BRANCH
+  local ok, resp = pcall(http.get, apiUrl, { ["User-Agent"] = "FloatOS-Installer" })
+  if ok and resp then
+    local body = resp.readAll()
+    resp.close()
+    local sha = body and string.match(body, '"sha"%s*:%s*"([0-9a-fA-F]+)"')
+    if sha and #sha == 40 then
+      return "https://raw.githubusercontent.com/" .. REPO_OWNER .. "/" .. REPO_NAME .. "/" .. sha .. "/", sha
+    end
+  end
+  return RAW_BASE, BRANCH
+end
+
+drawUI("Resolving latest version...", 0.03, REPO_OWNER .. "/" .. REPO_NAME)
+local resolvedBase, resolvedRef = resolveRawBase()
+RAW_BASE = resolvedBase
+
+drawUI("Fetching manifest.json...", 0.05, "ref: " .. string.sub(tostring(resolvedRef), 1, 10))
 local rawManifest, mErr = fetch(RAW_BASE .. "manifest.json", 3)
 if not rawManifest then
   clearAll()
