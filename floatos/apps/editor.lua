@@ -125,9 +125,10 @@ function editor.draw(win, comp, roles)
   -- Toolbar
   comp.fillRect(x, y, w, 1, roles.surfaceAlt, roles.text, " ")
   local label = (st.dirty and "*" or "") .. fs.getName(st.path)
-  comp.drawText(x + 1, y, ui.truncate(label, math.max(4, w - 20)), roles.accent, roles.surfaceAlt)
-  ui.drawButton(comp, win.hm, "ed_save", x + w - 18, y, 5, "Save", roles.selFg, roles.accent)
-  ui.drawButton(comp, win.hm, "ed_run", x + w - 12, y, 5, "Run", colors.black, roles.success)
+  comp.drawText(x + 1, y, ui.truncate(label, math.max(4, w - 25)), roles.accent, roles.surfaceAlt)
+  ui.drawButton(comp, win.hm, "ed_save", x + w - 23, y, 5, "Save", roles.selFg, roles.accent)
+  ui.drawButton(comp, win.hm, "ed_run", x + w - 17, y, 5, "Run", colors.black, roles.success)
+  ui.drawButton(comp, win.hm, "ed_prt", x + w - 11, y, 4, "Prt", colors.black, colors.white)
   ui.drawButton(comp, win.hm, "ed_keys", x + w - 6, y, 5, "Keys", roles.text, roles.btnBg)
 
   local bodyY = y + 1
@@ -229,6 +230,8 @@ function editor.onEvent(win, ev, sys)
         saveFile(st)
       elseif ev.hit.id == "ed_run" then
         if saveFile(st) then sys.launchApp("terminal", { cmd = st.path }) end
+      elseif ev.hit.id == "ed_prt" then
+        sys.launchApp("printer", { title = fs.getName(st.path), text = table.concat(st.lines, "\n") })
       elseif ev.hit.id == "ed_keys" then
         sys.osk.open({
           label = "Code",

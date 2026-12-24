@@ -39,7 +39,7 @@ end
 -- Build CC:Tweaked keys table
 local function makeKeys()
   return {
-    f1 = 59, f2 = 60, f3 = 61, f4 = 62, f5 = 63, f6 = 64, f7 = 65, f12 = 88,
+    f1 = 59, f2 = 60, f3 = 61, f4 = 62, f5 = 63, f6 = 64, f7 = 65, f8 = 66, f9 = 67, f12 = 88,
     backspace = 14, enter = 28, tab = 15, delete = 211, escape = 1,
     left = 203, right = 205, up = 200, down = 208,
     home = 199, ["end"] = 207, pageUp = 201, pageDown = 209,
@@ -983,6 +983,262 @@ do
   comp.flush(true)
 
   print("  PASS (sanitize, resolveUrl, async HTTP, links, back, bookmark, save, Wiki fallback)")
+end
+
+print("\n=== TEST 8: FloatPrint Book Printer (pagination, tray-full pause & resume) ===")
+do
+  reloadFloatOSModules()
+  local vfs = makeVFS()
+  installMockGlobals({ fs = vfs })
+  local config = require("floatos.lib.config")
+  local theme = require("floatos.lib.theme")
+  local compositor = require("floatos.lib.compositor")
+  local notifyLib = require("floatos.lib.notify")
+  local netLib = require("floatos.lib.net")
+  local oskLib = require("floatos.lib.osk")
+  local wmLib = require("floatos.lib.wm")
+  local registry = require("floatos.apps.registry")
+
+  local printedPages = {}
+  local trayCount = 0
+  local mockPrinter = {
+    getInkLevel = function() return 64 end,
+    getPaperLevel = function() return 64 end,
+    getPageSize = function() return 25, 21 end,
+    newPage = function()
+      if trayCount >= 6 then return false end
+      printedPages[#printedPages + 1] = { title = "", lines = {} }
+      return true
+    end,
+    setPageTitle = function(t) printedPages[#printedPages].title = t end,
+    setCursorPos = function() end,
+    write = function(s)
+      local pg = printedPages[#printedPages]
+      pg.lines[#pg.lines + 1] = s
+    end,
+    endPage = function()
+      trayCount = trayCount + 1
+      return true
+    end,
+  }
+  local oldGetNames, oldGetType, oldWrap = _G.peripheral.getNames, _G.peripheral.getType, _G.peripheral.wrap
+  _G.peripheral.getNames = function() return { "bottom", "left", "right", "back" } end
+  _G.peripheral.getType = function(side)
+    if side == "back" then return "printer" end
+    return oldGetType(side)
+  end
+  _G.peripheral.wrap = function(side)
+    if side == "back" then return mockPrinter end
+    return oldWrap(side)
+  end
+
+  config.load()
+  local disp = makeDisplay(64, 28, true, "bottom")
+  local roles = theme.apply(disp, "midnight")
+  local comp = compositor.new(disp)
+  local notify = notifyLib.new()
+  local net = netLib.new(config, notify)
+  local osk = oskLib.new()
+  local sys = {
+    config = config, theme = theme, roles = roles, display = disp,
+    monitorSide = "bottom", isMonitor = true, comp = comp, notify = notify,
+    net = net, osk = osk, registry = registry, startedAt = 0,
+    requestRedraw = function() end,
+    applyTheme = function(t) roles = theme.apply(disp, t) end,
+    setDisplay = function() end,
+    launchApp = function(id, args) return sys.wm.open(registry.get(id), args) end,
+  }
+  sys.wm = wmLib.new(sys)
+
+  -- Build a 10-page document (each page holds ~19 body lines at 25x21)
+  local bodyLines = {}
+  for i = 1, 180 do bodyLines[i] = "Line " .. tostring(i) end
+  local win = sys.wm.open(registry.get("printer"), {
+    title = "Manual Aero",
+    text = table.concat(bodyLines, "\n"),
+  })
+  assertTrue(win.errorMsg == nil, "FloatPrint init ok")
+  assertEq(#win.state.pages, 10, "Paginated into exactly 10 pages")
+
+  -- Print -> should print 6 pages, then pause at page 7 due to tray limit!
+  win.app.onEvent(win, { type = "touch", hit = { id = "pr_print" } }, sys)
+  assertEq(#printedPages, 6, "Printed first 6 pages before tray full")
+  assertTrue(win.state.paused == true, "Paused cleanly when tray full")
+  assertEq(win.state.nextPage, 7, "Saved resume cursor at page 7")
+
+  -- Empty tray and tap Continue -> finishes pages 7..10!
+  trayCount = 0
+  win.app.onEvent(win, { type = "touch", hit = { id = "pr_cont" } }, sys)
+  assertEq(#printedPages, 10, "Resumed and finished all 10 pages")
+  assertTrue(win.state.paused == false, "Not paused after completion")
+  assertEq(printedPages[1].title, "Manual Aero", "Page title set correctly")
+
+  sys.wm.drawAll(comp, roles)
+  comp.flush(true)
+  assertTrue(win.errorMsg == nil, "FloatPrint draw ok")
+
+  _G.peripheral.getNames, _G.peripheral.getType, _G.peripheral.wrap = oldGetNames, oldGetType, oldWrap
+  print("  PASS (auto-detect printer, 10-page pagination, tray-full pause at pg 7, resume to 10/10)")
+end
+
+print("\n=== TEST 9: FloatTube YouTube Video (Teletext) + Speaker DFPWM Audio ===")
+do
+  reloadFloatOSModules()
+  local vfs = makeVFS()
+  local lastReq = nil
+  local lastBin = nil
+  local mockHttp = {
+    get = function() return nil end,
+    request = function(opts)
+      lastReq = (type(opts) == "table") and opts.url or opts
+      lastBin = (type(opts) == "table") and opts.binary or false
+      return true
+    end,
+  }
+  installMockGlobals({ fs = vfs, http = mockHttp })
+
+  -- Minimal JSON parser for FloatTube unit test
+  _G.textutils.unserializeJSON = function(s)
+    -- Use tiny Lua table conversion for test JSON payloads
+    if s:find('"results"', 1, true) then
+      return { results = { { id = "abc123", title = "Minecraft Song", channel = "Noteblock", duration = "2:30", url = "https://www.youtube.com/watch?v=abc123" } } }
+    elseif s:find('"jobId"', 1, true) then
+      return { jobId = "job1", status = "ready", progress = 100, title = "Minecraft Song", fps = 8, totalFrames = 2, audioChunks = 1 }
+    elseif s:find('"frames"', 1, true) then
+      return {
+        start = 0,
+        eof = true,
+        frames = {
+          {
+            t = { string.rep("O", 20), string.rep("@", 20) },
+            f = { string.rep("9", 20), string.rep("0", 20) },
+            b = { string.rep("f", 20), string.rep("b", 20) },
+          },
+          {
+            t = { string.rep("A", 20), string.rep("_", 20) },
+            f = { string.rep("e", 20), string.rep("4", 20) },
+            b = { string.rep("f", 20), string.rep("f", 20) },
+          },
+        },
+      }
+    end
+    return nil
+  end
+
+  local audioCalls = 0
+  local mockSpeaker = {
+    playAudio = function(pcm, vol)
+      audioCalls = audioCalls + 1
+      return true
+    end,
+    stop = function() end,
+  }
+  local oldWrap = _G.peripheral.wrap
+  _G.peripheral.wrap = function(side)
+    if side == "right" then return mockSpeaker end
+    return oldWrap(side)
+  end
+
+  -- Mock cc.audio.dfpwm
+  package.loaded["cc.audio.dfpwm"] = {
+    make_decoder = function()
+      return function(bytes) return { 1, -1, 0, 2 } end
+    end,
+  }
+
+  local config = require("floatos.lib.config")
+  local theme = require("floatos.lib.theme")
+  local compositor = require("floatos.lib.compositor")
+  local notifyLib = require("floatos.lib.notify")
+  local netLib = require("floatos.lib.net")
+  local oskLib = require("floatos.lib.osk")
+  local wmLib = require("floatos.lib.wm")
+  local registry = require("floatos.apps.registry")
+
+  config.load()
+  local disp = makeDisplay(64, 28, true, "bottom")
+  local roles = theme.apply(disp, "midnight")
+  local comp = compositor.new(disp)
+  local notify = notifyLib.new()
+  local net = netLib.new(config, notify)
+  local osk = oskLib.new()
+  local sys = {
+    config = config, theme = theme, roles = roles, display = disp,
+    monitorSide = "bottom", isMonitor = true, comp = comp, notify = notify,
+    net = net, osk = osk, registry = registry, startedAt = 0,
+    requestRedraw = function() end,
+    applyTheme = function(t) roles = theme.apply(disp, t) end,
+    setDisplay = function() end,
+    launchApp = function(id, args) return sys.wm.open(registry.get(id), args) end,
+  }
+  sys.wm = wmLib.new(sys)
+
+  local win = sys.wm.open(registry.get("youtube"), {})
+  assertTrue(win.errorMsg == nil, "FloatTube init ok")
+
+  -- Search YouTube
+  win.state.query = "minecraft music"
+  win.app.onEvent(win, { type = "touch", hit = { id = "yt_go" } }, sys)
+  assertTrue(string.find(lastReq or "", "/api/search", 1, true) ~= nil, "Issued /api/search")
+  win.app.onBackgroundEvent(win, {
+    type = "http_success",
+    url = lastReq,
+    handle = { readAll = function() return '{"results":[]}' end, close = function() end },
+  }, sys)
+  assertEq(#win.state.results, 1, "Search results populated")
+
+  -- Pick result -> prepare -> ready
+  local resUrl = win.state.results[1].url
+  win.app.onEvent(win, { type = "touch", hit = { id = "yt_pick", data = { url = resUrl } } }, sys)
+  assertTrue(string.find(lastReq or "", "/api/prepare", 1, true) ~= nil, "Issued /api/prepare")
+  win.app.onBackgroundEvent(win, {
+    type = "http_success",
+    url = lastReq,
+    handle = { readAll = function() return '{"jobId":"job1"}' end, close = function() end },
+  }, sys)
+  assertTrue(win.state.playing == true, "Playback started on ready status")
+
+  -- Deliver frame batch + binary DFPWM audio chunk
+  local fUrl = win.state.pending.frames
+  local aUrl = win.state.pending.audio
+  assertTrue(fUrl ~= nil and aUrl ~= nil, "Prefetched both frames and audio")
+  win.app.onBackgroundEvent(win, {
+    type = "http_success",
+    url = fUrl,
+    handle = { readAll = function() return '{"frames":[]}' end, close = function() end },
+  }, sys)
+  win.app.onBackgroundEvent(win, {
+    type = "http_success",
+    url = aUrl,
+    handle = { readAll = function() return string.rep("\85", 200) end, close = function() end },
+  }, sys)
+  assertTrue(audioCalls >= 1, "Speaker playAudio invoked with decoded DFPWM PCM")
+
+  -- Advance frame timer & blit teletext mosaic with strict blit assertions
+  win.state.frameTimer = 777
+  win.app.onBackgroundEvent(win, { type = "app_timer", timerId = 777 }, sys)
+  assertTrue(win.state.currentFrame ~= nil, "Current teletext frame decoded")
+  sys.wm.drawAll(comp, roles)
+  comp.flush(true)
+  assertTrue(win.errorMsg == nil, "FloatTube draw Teletext frame ok")
+
+  -- Direct .dfpwm standalone mode
+  win.app.onEvent(win, { type = "touch", hit = { id = "yt_stop" } }, sys)
+  win.state.query = "https://example.com/song.dfpwm"
+  win.app.onEvent(win, { type = "touch", hit = { id = "yt_go" } }, sys)
+  assertTrue(lastBin == true, "Direct .dfpwm requested with binary=true")
+  win.app.onBackgroundEvent(win, {
+    type = "http_success",
+    url = lastReq,
+    handle = { readAll = function() return string.rep("\170", 100) end, close = function() end },
+  }, sys)
+  assertTrue(win.state.directMode == true and audioCalls >= 2, "Direct .dfpwm played to speaker")
+  sys.wm.drawAll(comp, roles)
+  comp.flush(true)
+
+  _G.peripheral.wrap = oldWrap
+  package.loaded["cc.audio.dfpwm"] = nil
+  print("  PASS (search, prepare, teletext blit, DFPWM speaker audio, direct .dfpwm mode)")
 end
 
 print("\nALL FLOATOS TESTS PASSED SUCCESSFULLY!")

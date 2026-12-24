@@ -378,12 +378,13 @@ function browser.draw(win, comp, roles)
   ui.drawInput(comp, win.hm, "web_addr", bx, y, addrW, st.addrInput, "Search or URL...", st.editingAddr, roles)
   ui.drawButton(comp, win.hm, "web_go", bx + addrW + 1, y, goW, "Go", roles.selFg, roles.accent)
 
-  -- Row 2: Title + Bookmark + Save
+  -- Row 2: Title + Print + Bookmark + Save
   comp.fillRect(x, y + 1, w, 1, roles.surfaceAlt, roles.text, " ")
   local bmIdx = isBookmarked(st, st.url)
   local titleColor = st.loading and roles.warning or roles.accent
-  local titleW = math.max(4, w - 12)
+  local titleW = math.max(4, w - 17)
   comp.drawText(x + 1, y + 1, ui.truncate(st.pageTitle or "", titleW), titleColor, roles.surfaceAlt, titleW)
+  ui.drawButton(comp, win.hm, "web_prt", x + w - 15, y + 1, 4, "Prt", colors.black, colors.white)
   ui.drawButton(comp, win.hm, "web_bm", x + w - 10, y + 1, 3, bmIdx and "*" or "+", bmIdx and colors.black or roles.text, bmIdx and roles.warning or roles.btnBg)
   ui.drawButton(comp, win.hm, "web_save", x + w - 6, y + 1, 6, "Save", roles.text, st.rawBody and roles.btnBg or roles.surfaceAlt)
 
@@ -532,6 +533,14 @@ function browser.onEvent(win, ev, sys)
         sys.notify.push("FloatWeb", "Bookmark saved!", { kind = "msg", duration = 2 })
       end
       saveBookmarks(st.bookmarks)
+    elseif id == "web_prt" then
+      local parts = {}
+      for _, b in ipairs(st.blocks or {}) do
+        if b.kind ~= "hr" and b.text and #b.text > 0 then
+          parts[#parts + 1] = b.text
+        end
+      end
+      sys.launchApp("printer", { title = st.pageTitle or "WebPage", text = table.concat(parts, "\n\n") })
     elseif id == "web_save" then
       saveCurrentPage(win, sys)
     end

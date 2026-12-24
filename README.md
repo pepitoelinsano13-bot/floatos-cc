@@ -46,8 +46,10 @@ Tambien puedes agregar un `Speaker` para recibir alertas sonoras en mensajes y `
 | App | Descripcion |
 |-----|-------------|
 | **FloatChat** | Mensajeria mesh por modem: canales, DMs con ACK `[OK]`, Buzz y envio de archivos |
-| **FloatWeb** | Navegador de internet asincrono (HTTP): busquedas DuckDuckGo Lite + fallback Wikipedia ES, enlaces clicables, favoritos y guardar paginas |
-| **FloatFiles** | Explorador de archivos con crear, borrar, editar, ejecutar `.lua` y enviar por modem |
+| **FloatWeb** | Navegador de internet asincrono (HTTP): busquedas DuckDuckGo Lite + fallback Wikipedia ES, enlaces clicables, favoritos y guardar/imprimir paginas |
+| **FloatTube** | Videos de YouTube (mosaico Teletext 2x3) + audio DFPWM en `Speaker` (via `./start_floattube.sh`) o streaming `.dfpwm` directo |
+| **FloatPrint** | Imprime libros multipagina en un `Printer` conectado a cualquier lado (con pausa automatica si se llena la bandeja de 6 hojas o falta tinta/papel) |
+| **FloatFiles** | Explorador de archivos con crear, borrar, editar, ejecutar `.lua`, imprimir y enviar por modem |
 | **FloatTerm** | Shell real de CraftOS dentro de una ventana flotante (`vterm`) |
 | **FloatCode** | Editor Lua multilinea con resaltado de sintaxis y boton `Run` |
 | **Control IO** | Inspector de perifericos, control Redstone analogico/digital (6 lados) y diagnostico Mesh |
@@ -64,6 +66,8 @@ Tambien puedes agregar un `Speaker` para recibir alertas sonoras en mensajes y `
 - `F5`: App Launcher
 - `F6`: SysMon
 - `F7`: FloatWeb (Navegador)
+- `F8`: FloatPrint (Impresora de libros)
+- `F9`: FloatTube (YouTube + Speaker)
 - `F12`: Salir limpiamente a CraftOS
 - `DEL` / `TAB` durante el splash de arranque: abortar a CraftOS
 

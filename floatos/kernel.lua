@@ -95,7 +95,8 @@ local function drawCompanionConsole(sys)
   line(11, string.rep("\140", math.max(1, nw)), colors.gray)
   line(12, "Keyboard forwards to bottom monitor!", colors.white)
   line(13, "F1:Chat F2:Files F3:Term F4:Prefs", colors.lightGray)
-  line(14, "F5:Apps F6:SysMon F7:Web F12:Exit", colors.lightGray)
+  line(14, "F5:Apps F6:Mon F7:Web F8:Prt F9:YT", colors.lightGray)
+  line(15, "F12:Exit to CraftOS", colors.lightGray)
   if #sys.net.pendingOffers > 0 then
     line(16, "Incoming file: " .. sys.net.pendingOffers[1].name, colors.orange)
   end
@@ -172,10 +173,22 @@ local function drawDock(comp, roles, sys, hm)
     end
   end
 
-  local compact = (w < 46)
-  local itemW = compact and 4 or 6
-  local gap = compact and 0 or 1
-  local innerW = (#dockApps * itemW) + math.max(0, #dockApps - 1) * gap
+  local n = #dockApps
+  local availInner = math.max(10, w - 6)
+  local itemW, gap = 6, 1
+  if (n * 6 + math.max(0, n - 1) * 1) > availInner then
+    if (n * 5 + math.max(0, n - 1) * 1) <= availInner then
+      itemW, gap = 5, 1
+    elseif (n * 4 + math.max(0, n - 1) * 1) <= availInner then
+      itemW, gap = 4, 1
+    elseif (n * 4) <= availInner then
+      itemW, gap = 4, 0
+    else
+      itemW, gap = 3, 0
+    end
+  end
+  local compact = (itemW <= 4)
+  local innerW = (n * itemW) + math.max(0, n - 1) * gap
   local dockW = math.min(w - 2, innerW + 4)
   local dockX = math.floor((w - dockW) / 2) + 1
   local dockY = h - 2
@@ -396,14 +409,20 @@ function kernel.run()
       sys.running = false
       sys.exitMode = "shell"
 
-    elseif evName == "timer" and raw[2] == timerId then
-      sys.tick = sys.tick + 1
-      if notify.tick() then sys.dirty = true end
-      if net.tick() then sys.dirty = true end
-      -- Clock/companion refresh every second
-      sys.dirty = true
-      wm.dispatchGlobalEvent({ type = "timer", tick = sys.tick })
-      timerId = os.startTimer(1)
+    elseif evName == "timer" then
+      if raw[2] == timerId then
+        sys.tick = sys.tick + 1
+        if notify.tick() then sys.dirty = true end
+        if net.tick() then sys.dirty = true end
+        sys.dirty = true
+        wm.dispatchGlobalEvent({ type = "timer", tick = sys.tick })
+        timerId = os.startTimer(1)
+      else
+        wm.dispatchGlobalEvent({ type = "app_timer", timerId = raw[2] })
+      end
+
+    elseif evName == "speaker_audio_empty" then
+      wm.dispatchGlobalEvent({ type = "speaker_audio_empty", side = raw[2] })
 
     elseif evName == "rednet_message" then
       if net.handleMessage(raw[2], raw[3], raw[4]) then
@@ -563,6 +582,10 @@ function kernel.run()
         sys.launchApp("sysmon")
       elseif keyCode == keys.f7 then
         sys.launchApp("browser")
+      elseif keyCode == keys.f8 then
+        sys.launchApp("printer")
+      elseif keyCode == keys.f9 then
+        sys.launchApp("youtube")
       elseif keyCode == keys.f12 then
         sys.running = false
         sys.exitMode = "shell"

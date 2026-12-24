@@ -126,6 +126,9 @@ function files.draw(win, comp, roles, sys)
     if bx + 6 <= x + w then
       ui.drawButton(comp, win.hm, "fs_send", bx, barY, 6, "Send", colors.white, roles.accentAlt); bx = bx + 7
     end
+    if bx + 4 <= x + w then
+      ui.drawButton(comp, win.hm, "fs_prt", bx, barY, 4, "Prt", colors.black, colors.white); bx = bx + 5
+    end
   end
   if st.selected and bx + 5 <= x + w then
     ui.drawButton(comp, win.hm, "fs_del", bx, barY, 5, "Del", colors.white, roles.danger)
@@ -220,6 +223,8 @@ function files.onEvent(win, ev, sys)
       st.nameInput = ""
     elseif id == "fs_edit" and st.selected then
       sys.launchApp("editor", { path = st.selected })
+    elseif id == "fs_prt" and st.selected then
+      sys.launchApp("printer", { path = st.selected })
     elseif id == "fs_run" and st.selected then
       sys.launchApp("terminal", { cmd = st.selected })
     elseif id == "fs_del" and st.selected then
