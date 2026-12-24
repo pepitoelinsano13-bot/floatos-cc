@@ -410,6 +410,11 @@ function kernel.run()
         sys.dirty = true
       end
 
+    elseif evName == "modem_message" then
+      if net.handleModemMessage(raw[2], raw[3], raw[4], raw[5], raw[6]) then
+        sys.dirty = true
+      end
+
     elseif evName == "http_success" or evName == "http_failure" then
       wm.dispatchGlobalEvent({ type = evName, url = raw[2], handle = raw[3], err = raw[3] })
       sys.dirty = true

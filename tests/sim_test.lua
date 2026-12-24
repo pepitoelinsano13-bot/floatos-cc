@@ -604,89 +604,156 @@ do
   local notifyLib = require("floatos.lib.notify")
 
   local switch = makeRednetSwitch()
+  local rawBus = { nodes = {}, queue = {} }
+  function rawBus.register(nodeId, handler) rawBus.nodes[nodeId] = handler end
+  function rawBus.transmit(fromId, ch, repCh, env, distance)
+    for nid in pairs(rawBus.nodes) do
+      if nid ~= fromId then
+        rawBus.queue[#rawBus.queue + 1] = { fromId = fromId, toId = nid, ch = ch, repCh = repCh, env = env, distance = distance }
+      end
+    end
+  end
+  local function drainAll()
+    local guard = 0
+    while (#switch.queue > 0 or #rawBus.queue > 0) and guard < 300 do
+      guard = guard + 1
+      if #switch.queue > 0 then
+        local item = table.remove(switch.queue, 1)
+        local h = switch.nodes[item.toId]
+        if h then h(item.fromId, item.msg, item.proto) end
+      end
+      if #rawBus.queue > 0 then
+        local item = table.remove(rawBus.queue, 1)
+        local h = rawBus.nodes[item.toId]
+        if h then h("left", item.ch, item.repCh, item.env, item.distance) end
+      end
+    end
+  end
 
-  local function makeNode(id, username)
+  local function nonSysMsgs(list)
+    local out = {}
+    for _, m in ipairs(list or {}) do
+      if m.fromUser ~= "SYSTEM" then out[#out + 1] = m end
+    end
+    return out
+  end
+
+  local function makeNode(id, username, opts)
+    opts = opts or {}
     local vfs = makeVFS()
-    local cfgData = { username = username, hostname = "Host-" .. id, avatarColor = _G.colors.cyan, status = "online", version = "1.0.0" }
+    local cfgData = { username = username, hostname = "Host-" .. id, avatarColor = _G.colors.cyan, status = "online", version = "1.2.0" }
     local cfg = {
       get = function(k) return cfgData[k] end,
       set = function(k, v) cfgData[k] = v end,
     }
-    local savedFs, savedId, savedRednet = _G.fs, _G.os.getComputerID, _G.rednet
-    _G.fs = vfs
-    _G.os.getComputerID = function() return id end
-    _G.rednet = {
-      open = function() end,
-      broadcast = function(pkt, proto) switch.broadcast(id, pkt, proto) end,
-      send = function(toId, pkt, proto) switch.send(id, toId, pkt, proto) end,
-    }
-    local notify = notifyLib.new()
-    local n = netLib.new(cfg, notify)
-    -- Bind handleMessage with this node's VFS and rednet context
-    local origHandle = n.handleMessage
-    local wrappedHandle = function(senderId, pkt, proto)
-      local pfs, pid, prn = _G.fs, _G.os.getComputerID, _G.rednet
+    local savedFs, savedId, savedRednet, savedWrap = _G.fs, _G.os.getComputerID, _G.rednet, _G.peripheral.wrap
+    local function enterCtx()
       _G.fs = vfs
       _G.os.getComputerID = function() return id end
-      _G.rednet = {
+      _G.rednet = opts.disableRednet and {
         open = function() end,
-        broadcast = function(p, pr) switch.broadcast(id, p, pr) end,
-        send = function(to, p, pr) switch.send(id, to, p, pr) end,
+        host = function() end,
+        broadcast = function() end,
+        send = function() end,
+      } or {
+        open = function() end,
+        host = function() end,
+        broadcast = function(pkt, proto) switch.broadcast(id, pkt, proto) end,
+        send = function(toId, pkt, proto) switch.send(id, toId, pkt, proto) end,
       }
-      local r = origHandle(senderId, pkt, proto)
-      _G.fs, _G.os.getComputerID, _G.rednet = pfs, pid, prn
-      return r
+      _G.peripheral.wrap = function(side)
+        if side == "left" then
+          return {
+            isWireless = function() return opts.wireless ~= false end,
+            open = function() end,
+            transmit = function(ch, repCh, env) rawBus.transmit(id, ch, repCh, env, opts.distance) end,
+          }
+        end
+        return savedWrap(side)
+      end
     end
-    switch.register(id, wrappedHandle)
-    _G.fs, _G.os.getComputerID, _G.rednet = savedFs, savedId, savedRednet
+    local function exitCtx()
+      _G.fs, _G.os.getComputerID, _G.rednet, _G.peripheral.wrap = savedFs, savedId, savedRednet, savedWrap
+    end
+
+    enterCtx()
+    local notify = notifyLib.new()
+    local n = netLib.new(cfg, notify)
+    exitCtx()
+
+    local origHandle = n.handleMessage
+    local origModem = n.handleModemMessage
+    if not opts.disableRednet then
+      switch.register(id, function(senderId, pkt, proto)
+        enterCtx()
+        local r = origHandle(senderId, pkt, proto)
+        exitCtx()
+        return r
+      end)
+    end
+    rawBus.register(id, function(side, ch, repCh, env, dist)
+      enterCtx()
+      local r = origModem(side, ch, repCh, env, dist)
+      exitCtx()
+      return r
+    end)
     return {
       net = n,
       vfs = vfs,
       notify = notify,
       run = function(fn)
-        local pfs, pid, prn = _G.fs, _G.os.getComputerID, _G.rednet
-        _G.fs = vfs
-        _G.os.getComputerID = function() return id end
-        _G.rednet = {
-          open = function() end,
-          broadcast = function(p, pr) switch.broadcast(id, p, pr) end,
-          send = function(to, p, pr) switch.send(id, to, p, pr) end,
-        }
+        enterCtx()
         local ok, a, b = pcall(fn)
-        _G.fs, _G.os.getComputerID, _G.rednet = pfs, pid, prn
+        exitCtx()
         if not ok then error(a) end
         return a, b
       end,
     }
   end
 
-  local n1 = makeNode(1, "Jose")
-  local n2 = makeNode(2, "AeroPilot")
+  local n1 = makeNode(1, "Jose", { distance = 12 })
+  -- Pre-existing message on Node 1 BEFORE Node 2 boots
+  n1.run(function() n1.net.sendMessage("#general", "Mensaje previo al arranque") end)
+  drainAll()
 
-  -- Discovery
-  n1.run(function() n1.net.broadcastPresence("hello") end)
-  switch.drain()
-  assertEq(n2.net.onlinePeerCount(), 1, "Node 2 discovered Node 1")
-  assertEq(n1.net.onlinePeerCount(), 1, "Node 1 discovered Node 2")
+  -- Node 2 boots and sends hello -> instant discovery + hello_ack + history auto-sync!
+  local n2 = makeNode(2, "AeroPilot", { distance = 12 })
+  n2.run(function() n2.net.broadcastPresence("hello") end)
+  drainAll()
+  assertEq(n2.net.onlinePeerCount(), 1, "Node 2 auto-connected to Node 1")
+  assertEq(n1.net.onlinePeerCount(), 1, "Node 1 auto-connected to Node 2")
+  assertEq(n2.net.connectionState(), "connected", "Node 2 connectionState == connected")
+  assertTrue(string.find(n2.net.autoConnectSummary(), "ONLINE: 1 peer", 1, true) ~= nil, "autoConnectSummary shows ONLINE")
 
-  -- Channel message
+  local synced2 = nonSysMsgs(n2.net.getMessages("#general"))
+  assertEq(#synced2, 1, "Node 2 auto-synced recent #general message on connect")
+  assertEq(synced2[1].text, "Mensaje previo al arranque", "Synced text intact")
+
+  -- Reboot Node 2: Node 1 ALREADY knows Node 2, must still reply with hello_ack immediately!
+  local n2b = makeNode(2, "AeroPilot", { distance = 12 })
+  n2b.run(function() n2b.net.broadcastPresence("hello") end)
+  drainAll()
+  assertEq(n2b.net.onlinePeerCount(), 1, "Rebooted Node 2 immediately re-discovered Node 1 via hello_ack")
+  n2 = n2b
+
+  -- Channel message over BOTH transports must be delivered EXACTLY ONCE (dedup)!
   n1.run(function() n1.net.sendMessage("#general", "Hola desde nodo 1!") end)
-  switch.drain()
-  local chMsgs = n2.net.getMessages("#general")
-  assertEq(#chMsgs, 1, "Node 2 received #general message")
-  assertEq(chMsgs[1].text, "Hola desde nodo 1!", "Channel text intact")
+  drainAll()
+  local chMsgs = nonSysMsgs(n2.net.getMessages("#general"))
+  assertEq(#chMsgs, 2, "Dual-transport #general deduped to exact count (sync + live)")
+  assertEq(chMsgs[2].text, "Hola desde nodo 1!", "Channel text intact")
 
   -- Private DM + ACK
   n1.run(function() n1.net.sendMessage("@2", "Mensaje privado") end)
-  switch.drain()
-  local dm2 = n2.net.getMessages("@1")
-  assertEq(#dm2, 1, "Node 2 received DM")
-  local dm1 = n1.net.getMessages("@2")
+  drainAll()
+  local dm2 = nonSysMsgs(n2.net.getMessages("@1"))
+  assertEq(#dm2, 1, "Node 2 received DM exactly once")
+  local dm1 = nonSysMsgs(n1.net.getMessages("@2"))
   assertTrue(dm1[1].ack == true, "Node 1 DM received ACK [OK]")
 
   -- Buzz notification
   n2.run(function() n2.net.sendBuzz("@1") end)
-  switch.drain()
+  drainAll()
   assertTrue(#n1.notify.history >= 1, "Node 1 received Buzz toast")
 
   -- File transfer offer -> accept -> save
@@ -697,17 +764,25 @@ do
     local ok = n1.net.offerFile(2, "/flight.lua")
     assertTrue(ok == true, "File offer sent")
   end)
-  switch.drain()
+  drainAll()
   assertEq(#n2.net.pendingOffers, 1, "Node 2 has pending file offer")
   local offerId = n2.net.pendingOffers[1].offerId
   n2.run(function() n2.net.respondFileOffer(offerId, true) end)
-  switch.drain()
+  drainAll()
   assertTrue(n2.vfs.exists("/floatos/downloads/flight.lua"), "File saved to /floatos/downloads/flight.lua")
   local rf = n2.vfs.open("/floatos/downloads/flight.lua", "r")
   assertEq(rf.readAll(), "return 'cleared for takeoff'", "Transferred file content matches")
   rf.close()
 
-  print("  PASS (discovery, #general, DM ACK, buzz, and file transfer verified)")
+  -- Raw modem_message-ONLY path (rednet completely silent!)
+  local n3 = makeNode(3, "RawA", { disableRednet = true, distance = 15 })
+  local n4 = makeNode(4, "RawB", { disableRednet = true, distance = 15 })
+  n3.run(function() n3.net.broadcastPresence("hello") end)
+  drainAll()
+  assertEq(n3.net.peers[4] and n3.net.peers[4].distance, 15, "Raw modem_message peer distance captured")
+  assertEq(n4.net.peers[3] and n4.net.peers[3].online, true, "Raw-only node auto-connected without rednet")
+
+  print("  PASS (auto-connect, reboot hello_ack, sync, dual-transport dedup, raw-only modem, DM ACK, buzz, file transfer)")
 end
 
 print("\n=== TEST 6: Strict CC:Tweaked _ENV require sandbox (startup.lua -> boot.lua -> kernel.lua) ===")

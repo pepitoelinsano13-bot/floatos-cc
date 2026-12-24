@@ -1,15 +1,19 @@
--- FloatMesh networking & FloatChat store
--- Auto-discovers wired, wireless, and ender modems for inter-system messaging
+-- FloatMesh v1.2.0 networking & FloatChat store
+-- Zero-config dual-transport auto-connect: rednet + raw modem channel 44700
 
 local ui = require("floatos.lib.ui")
 
 local net = {}
 
 net.PROTOCOL = "floatos_mesh_v1"
-net.HEARTBEAT_INTERVAL = 8
-net.PEER_STALE_SEC = 28
+net.MESH_CHANNEL = 44700
+net.HEARTBEAT_INTERVAL = 4
+net.PEER_STALE_SEC = 15
+net.RESCAN_INTERVAL = 3
 net.MAX_HISTORY = 120
+net.MAX_SYNC_MSGS = 10
 net.MAX_FILE_BYTES = 65536
+net.SEEN_TTL_SEC = 30
 
 local HISTORY_PATH = "/floatos/data/chat_history.cfg"
 local DOWNLOADS_DIR = "/floatos/downloads"
@@ -35,8 +39,18 @@ local function sanitizeFilename(name)
   return name
 end
 
+local pktSeq = 0
 local function makeMsgId(myId)
-  return tostring(myId) .. "-" .. tostring(math.floor(nowSec() * 1000)) .. "-" .. tostring(math.random(100, 999))
+  pktSeq = pktSeq + 1
+  return tostring(myId) .. "-" .. tostring(math.floor(nowSec() * 1000)) .. "-" .. tostring(pktSeq) .. "-" .. tostring(math.random(100, 999))
+end
+
+local function hasMessageId(list, msgId)
+  if not list or not msgId then return false end
+  for i = #list, 1, -1 do
+    if list[i].id == msgId then return true end
+  end
+  return false
 end
 
 function net.new(config, notify)
@@ -44,18 +58,23 @@ function net.new(config, notify)
   local self = {
     id = myId,
     PROTOCOL = net.PROTOCOL,
+    MESH_CHANNEL = net.MESH_CHANNEL,
     config = config,
     notify = notify,
-    modems = {},         -- { {side="left", isWireless=true}, ... }
-    peers = {},          -- [peerId] = { id, name, username, color, status, version, channels, lastSeen, online }
+    modems = {},         -- { {side="left", isWireless=true, modemType="wireless"}, ... }
+    peers = {},          -- [peerId] = { id, name, username, color, status, version, channels, lastSeen, online, distance, linkType }
     rooms = { "#general", "#ops" },
     messages = {},       -- [key] = { {id, room, fromId, fromUser, fromColor, text, ts, isDM, outgoing, ack} ... }
     unread = {},         -- [key] = count
     pendingOffers = {},  -- list of incoming file offers awaiting accept/decline
     outgoingOffers = {}, -- [offerId] = { offerId, toId, name, path, content, size }
+    seenPkts = {},       -- [pktId] = timestamp for dual-transport dedup
     txCount = 0,
     rxCount = 0,
     lastHeartbeat = 0,
+    lastRescan = 0,
+    bootTicks = 0,
+    syncedOnce = false,
     onChange = nil,
   }
 
@@ -131,11 +150,32 @@ function net.new(config, notify)
   local function appendMessage(key, msg)
     if not self.messages[key] then self.messages[key] = {} end
     local list = self.messages[key]
+    if msg.id and hasMessageId(list, msg.id) then return false end
     list[#list + 1] = msg
     while #list > net.MAX_HISTORY do
       table.remove(list, 1)
     end
     self.saveStore()
+    return true
+  end
+
+  local function markSeen(pktId)
+    if not pktId then return true end
+    local now = nowSec()
+    if self.seenPkts[pktId] then
+      return false
+    end
+    self.seenPkts[pktId] = now
+    return true
+  end
+
+  local function pruneSeen()
+    local now = nowSec()
+    for pid, ts in pairs(self.seenPkts) do
+      if (now - ts) > net.SEEN_TTL_SEC then
+        self.seenPkts[pid] = nil
+      end
+    end
   end
 
   function self.getMessages(key)
@@ -155,9 +195,19 @@ function net.new(config, notify)
     return total
   end
 
+  local function modemSignature(list)
+    local parts = {}
+    for _, m in ipairs(list) do
+      parts[#parts + 1] = m.side .. ":" .. m.modemType
+    end
+    table.sort(parts)
+    return table.concat(parts, ",")
+  end
+
   function self.scanModems()
+    local prevSig = modemSignature(self.modems)
     self.modems = {}
-    if not peripheral or not peripheral.getNames then return self.modems end
+    if not peripheral or not peripheral.getNames then return self.modems, false end
     local names = peripheral.getNames()
     for _, side in ipairs(names) do
       if peripheral.getType(side) == "modem" then
@@ -170,6 +220,9 @@ function net.new(config, notify)
         if rednet and rednet.open then
           pcall(rednet.open, side)
         end
+        if m and m.open then
+          pcall(m.open, net.MESH_CHANNEL)
+        end
         self.modems[#self.modems + 1] = {
           side = side,
           isWireless = isW,
@@ -177,25 +230,95 @@ function net.new(config, notify)
         }
       end
     end
-    return self.modems
+    if #self.modems > 0 and rednet and rednet.host then
+      local host = tostring(self.config.get("hostname") or ("Float-" .. tostring(self.id)))
+      pcall(rednet.host, net.PROTOCOL, host)
+    end
+    self.lastRescan = nowSec()
+    local newSig = modemSignature(self.modems)
+    return self.modems, (newSig ~= prevSig and #self.modems > 0)
   end
 
   function self.hasModem()
     return #self.modems > 0
   end
 
+  function self.connectionState()
+    if not self.hasModem() then return "offline" end
+    if self.onlinePeerCount() > 0 then return "connected" end
+    return "searching"
+  end
+
+  function self.autoConnectSummary()
+    if not self.hasModem() then
+      return "NO MODEM - attach wired/wireless/ender"
+    end
+    local primary = self.modems[1]
+    local mlabel = primary.side .. "/" .. (primary.isWireless and "wifi" or "cable")
+    local count = self.onlinePeerCount()
+    if count > 0 then
+      return "ONLINE: " .. tostring(count) .. (count == 1 and " peer" or " peers") .. " (" .. mlabel .. ")"
+    end
+    return "AUTO-CONNECTING... (" .. mlabel .. ")"
+  end
+
+  local function stampPacket(pkt, targetId)
+    if type(pkt) ~= "table" then return pkt end
+    if not pkt.pktId then
+      pkt.pktId = makeMsgId(self.id)
+    end
+    pkt.fromId = pkt.fromId or self.id
+    if targetId ~= nil then
+      pkt.targetId = tonumber(targetId)
+    end
+    return pkt
+  end
+
+  local function transmitRaw(pkt)
+    if not peripheral or not peripheral.wrap then return false end
+    local sentAny = false
+    local env = {
+      protocol = net.PROTOCOL,
+      senderId = self.id,
+      targetId = pkt.targetId,
+      pkt = pkt,
+    }
+    for _, m in ipairs(self.modems) do
+      local wrap = peripheral.wrap(m.side)
+      if wrap and wrap.transmit then
+        local ok = pcall(wrap.transmit, net.MESH_CHANNEL, net.MESH_CHANNEL, env)
+        if ok then sentAny = true end
+      end
+    end
+    return sentAny
+  end
+
   function self.broadcast(pkt)
-    if not self.hasModem() or not rednet or not rednet.broadcast then return false end
-    local ok = pcall(rednet.broadcast, pkt, net.PROTOCOL)
-    if ok then self.txCount = self.txCount + 1 end
-    return ok
+    if not self.hasModem() then return false end
+    stampPacket(pkt, nil)
+    markSeen(pkt.pktId)
+    local okR = false
+    if rednet and rednet.broadcast then
+      okR = pcall(rednet.broadcast, pkt, net.PROTOCOL)
+    end
+    local okM = transmitRaw(pkt)
+    if okR or okM then self.txCount = self.txCount + 1 end
+    return okR or okM
   end
 
   function self.sendTo(targetId, pkt)
-    if not self.hasModem() or not rednet or not rednet.send then return false end
-    local ok = pcall(rednet.send, tonumber(targetId), pkt, net.PROTOCOL)
-    if ok then self.txCount = self.txCount + 1 end
-    return ok
+    if not self.hasModem() then return false end
+    local tid = tonumber(targetId)
+    if not tid then return false end
+    stampPacket(pkt, tid)
+    markSeen(pkt.pktId)
+    local okR = false
+    if rednet and rednet.send then
+      okR = pcall(rednet.send, tid, pkt, net.PROTOCOL)
+    end
+    local okM = transmitRaw(pkt)
+    if okR or okM then self.txCount = self.txCount + 1 end
+    return okR or okM
   end
 
   function self.broadcastPresence(kind)
@@ -212,6 +335,21 @@ function net.new(config, notify)
     }
     self.lastHeartbeat = nowSec()
     return self.broadcast(pkt)
+  end
+
+  function self.sendPresenceTo(targetId, kind)
+    local pkt = {
+      type = kind or "hello_ack",
+      id = self.id,
+      name = self.config.get("hostname"),
+      username = self.config.get("username"),
+      color = self.config.get("avatarColor"),
+      status = self.config.get("status"),
+      version = self.config.get("version"),
+      channels = self.rooms,
+      ts = nowSec(),
+    }
+    return self.sendTo(targetId, pkt)
   end
 
   function self.onlinePeerCount()
@@ -296,7 +434,7 @@ function net.new(config, notify)
       room = targetKey,
       fromId = self.id,
       fromUser = "SYSTEM",
-      fromColor = colors.warning or colors.yellow,
+      fromColor = colors.yellow,
       text = "* You sent a buzz *",
       ts = ui.formatClock("24h"),
       isDM = isDM,
@@ -374,37 +512,138 @@ function net.new(config, notify)
     return true
   end
 
-  function self.handleMessage(senderId, pkt, protocol)
+  local function updatePeerMeta(senderId, pkt, now, meta)
+    local existing = self.peers[senderId]
+    local wasOffline = (not existing) or (not existing.online)
+    local linkType = (meta and meta.linkType) or (existing and existing.linkType) or "rednet"
+    local dist = (meta and meta.distance) or (existing and existing.distance)
+    local username = tostring((pkt and (pkt.username or pkt.fromUser)) or (existing and existing.username) or ("User-" .. tostring(senderId)))
+    local p = {
+      id = senderId,
+      name = tostring((pkt and pkt.name) or (existing and existing.name) or ("Float-" .. tostring(senderId))),
+      username = username,
+      color = (pkt and (pkt.color or pkt.fromColor)) or (existing and existing.color) or colors.cyan,
+      status = (pkt and pkt.status) or (existing and existing.status) or "online",
+      version = (pkt and pkt.version) or (existing and existing.version) or "1.2",
+      channels = (pkt and pkt.channels) or (existing and existing.channels) or { "#general" },
+      lastSeen = now,
+      online = true,
+      linkType = linkType,
+      distance = dist,
+    }
+    self.peers[senderId] = p
+
+    if wasOffline then
+      appendMessage("#general", {
+        id = "join-" .. tostring(senderId) .. "-" .. tostring(math.floor(now)),
+        room = "#general",
+        fromId = senderId,
+        fromUser = "SYSTEM",
+        fromColor = colors.lime,
+        text = "* " .. username .. " (#" .. tostring(senderId) .. ") connected *",
+        ts = ui.formatClock("24h"),
+        isDM = false,
+        outgoing = false,
+        ack = true,
+      })
+      if self.notify then
+        self.notify.push("Peer Connected", username .. " (#" .. tostring(senderId) .. ")", {
+          kind = "info",
+          appId = "chat",
+          appArgs = { room = "#general" },
+          duration = 4,
+        })
+      end
+    end
+    return wasOffline
+  end
+
+  local function sendRecentGeneralSync(targetId)
+    local list = self.messages["#general"] or {}
+    local slice = {}
+    for i = #list, 1, -1 do
+      local m = list[i]
+      if m.fromUser ~= "SYSTEM" then
+        table.insert(slice, 1, {
+          id = m.id,
+          room = "#general",
+          fromId = m.fromId,
+          fromUser = m.fromUser,
+          fromColor = m.fromColor,
+          text = m.text,
+          ts = m.ts,
+        })
+        if #slice >= net.MAX_SYNC_MSGS then break end
+      end
+    end
+    if #slice > 0 then
+      self.sendTo(targetId, {
+        type = "sync_res",
+        room = "#general",
+        messages = slice,
+      })
+    end
+  end
+
+  function self.handleMessage(senderId, pkt, protocol, meta)
     if protocol ~= net.PROTOCOL or type(pkt) ~= "table" then return false end
     if senderId == self.id then return false end
+    if pkt.targetId ~= nil and tonumber(pkt.targetId) ~= self.id then
+      return false
+    end
+    if pkt.pktId and not markSeen(pkt.pktId) then
+      return false
+    end
     self.rxCount = self.rxCount + 1
     local ptype = pkt.type
     local now = nowSec()
 
-    if ptype == "hello" or ptype == "heartbeat" then
-      local existing = self.peers[senderId]
-      self.peers[senderId] = {
-        id = senderId,
-        name = tostring(pkt.name or ("Float-" .. tostring(senderId))),
-        username = tostring(pkt.username or ("User-" .. tostring(senderId))),
-        color = pkt.color or colors.cyan,
-        status = pkt.status or "online",
-        version = pkt.version or "1.0",
-        channels = pkt.channels or { "#general" },
-        lastSeen = now,
-        online = true,
-      }
-      if ptype == "hello" and not existing then
-        self.broadcastPresence("heartbeat")
+    if ptype == "hello" or ptype == "hello_ack" or ptype == "heartbeat" then
+      local wasOffline = updatePeerMeta(senderId, pkt, now, meta)
+      -- Always answer hello immediately so rebooted peers pair in < 1 second
+      if ptype == "hello" then
+        self.sendPresenceTo(senderId, "hello_ack")
+      end
+      -- Request recent #general messages on first connection if we have none
+      if wasOffline and not self.syncedOnce then
+        self.syncedOnce = true
+        self.sendTo(senderId, { type = "sync_req", room = "#general" })
       end
       emitChange()
+      return true
+
+    elseif ptype == "sync_req" then
+      sendRecentGeneralSync(senderId)
+      return true
+
+    elseif ptype == "sync_res" then
+      if type(pkt.messages) == "table" then
+        local added = false
+        for _, m in ipairs(pkt.messages) do
+          if type(m) == "table" and m.id and m.text then
+            local ok = appendMessage("#general", {
+              id = m.id,
+              room = "#general",
+              fromId = m.fromId,
+              fromUser = tostring(m.fromUser or ("User-" .. tostring(m.fromId))),
+              fromColor = m.fromColor or colors.lightBlue,
+              text = tostring(m.text),
+              ts = m.ts or "--:--",
+              isDM = false,
+              outgoing = (m.fromId == self.id),
+              ack = true,
+            })
+            if ok then added = true end
+          end
+        end
+        if added then emitChange() end
+      end
       return true
 
     elseif ptype == "chat_msg" then
       local isDM = pkt.isDM == true
       local key = isDM and self.roomKeyForPeer(senderId) or tostring(pkt.room or "#general")
       if not isDM then
-        -- Auto-track channel if not in list
         local found = false
         for _, r in ipairs(self.rooms) do
           if r == key then found = true; break end
@@ -413,6 +652,7 @@ function net.new(config, notify)
           self.rooms[#self.rooms + 1] = key
         end
       end
+      updatePeerMeta(senderId, pkt, now, meta)
       local msg = {
         id = pkt.msgId or makeMsgId(senderId),
         room = key,
@@ -425,22 +665,9 @@ function net.new(config, notify)
         outgoing = false,
         ack = true,
       }
-      appendMessage(key, msg)
-      self.unread[key] = (self.unread[key] or 0) + 1
-      if not self.peers[senderId] then
-        self.peers[senderId] = {
-          id = senderId,
-          name = "Float-" .. tostring(senderId),
-          username = msg.fromUser,
-          color = msg.fromColor,
-          status = "online",
-          version = "1.0",
-          lastSeen = now,
-          online = true,
-        }
-      else
-        self.peers[senderId].lastSeen = now
-        self.peers[senderId].online = true
+      local inserted = appendMessage(key, msg)
+      if inserted then
+        self.unread[key] = (self.unread[key] or 0) + 1
       end
       if isDM then
         self.sendTo(senderId, {
@@ -449,7 +676,7 @@ function net.new(config, notify)
           fromId = self.id,
         })
       end
-      if self.notify then
+      if inserted and self.notify then
         local title = isDM and ("DM " .. msg.fromUser) or (key .. " " .. msg.fromUser)
         self.notify.push(title, msg.text, {
           kind = "msg",
@@ -480,6 +707,7 @@ function net.new(config, notify)
       local isDM = pkt.room == "dm"
       local key = isDM and self.roomKeyForPeer(senderId) or tostring(pkt.room or "#general")
       local fromUser = tostring(pkt.fromUser or ("User-" .. tostring(senderId)))
+      updatePeerMeta(senderId, pkt, now, meta)
       appendMessage(key, {
         id = makeMsgId(senderId),
         room = key,
@@ -505,6 +733,7 @@ function net.new(config, notify)
       return true
 
     elseif ptype == "file_offer" then
+      updatePeerMeta(senderId, pkt, now, meta)
       local offer = {
         offerId = pkt.offerId,
         fromId = senderId,
@@ -603,18 +832,57 @@ function net.new(config, notify)
     return false
   end
 
+  function self.handleModemMessage(side, channel, replyChannel, payload, distance)
+    if channel ~= net.MESH_CHANNEL or type(payload) ~= "table" then return false end
+    if payload.protocol ~= net.PROTOCOL or type(payload.pkt) ~= "table" then return false end
+    local senderId = tonumber(payload.senderId or payload.pkt.fromId)
+    if not senderId or senderId == self.id then return false end
+    local linkType = "wired"
+    local distVal = nil
+    if distance ~= nil then
+      linkType = "wireless"
+      distVal = math.floor(tonumber(distance) or 0)
+    end
+    return self.handleMessage(senderId, payload.pkt, payload.protocol, {
+      side = side,
+      linkType = linkType,
+      distance = distVal,
+    })
+  end
+
   function self.tick()
     local now = nowSec()
-    if (now - self.lastHeartbeat) >= net.HEARTBEAT_INTERVAL then
-      self.broadcastPresence("heartbeat")
-    end
+    self.bootTicks = self.bootTicks + 1
     local changed = false
+
+    -- Periodic modem auto-discovery (detects newly plugged cables/modems automatically)
+    if (now - self.lastRescan) >= net.RESCAN_INTERVAL then
+      local _, added = self.scanModems()
+      if added then
+        self.broadcastPresence("hello")
+        changed = true
+      end
+    end
+
+    -- Fast boot discovery burst (t=1s and t=3s), then 4s heartbeats
+    if self.bootTicks == 1 or self.bootTicks == 3 then
+      if self.hasModem() then
+        self.broadcastPresence("hello")
+      end
+    elseif (now - self.lastHeartbeat) >= net.HEARTBEAT_INTERVAL then
+      if self.hasModem() then
+        self.broadcastPresence("heartbeat")
+      end
+    end
+
     for _, p in pairs(self.peers) do
       if p.online and (now - (p.lastSeen or 0)) > net.PEER_STALE_SEC then
         p.online = false
         changed = true
       end
     end
+
+    pruneSeen()
     if changed then emitChange() end
     return changed
   end

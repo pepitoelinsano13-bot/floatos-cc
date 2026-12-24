@@ -188,7 +188,19 @@ function chat.draw(win, comp, roles, sys)
     local pid = tonumber(string.sub(st.activeRoom, 2))
     local p = pid and net.peers[pid]
     if p then
-      headerTitle = "@" .. p.username .. (p.online and " [ON]" or " [OFF]")
+      local link = ""
+      if p.online then
+        if p.distance ~= nil then
+          link = " [" .. tostring(p.distance) .. "m]"
+        elseif p.linkType == "wired" then
+          link = " [CABLE]"
+        else
+          link = " [ON]"
+        end
+      else
+        link = " [OFF]"
+      end
+      headerTitle = "@" .. p.username .. link
     end
   end
   local btnRight = mainX + mainW
@@ -208,12 +220,21 @@ function chat.draw(win, comp, roles, sys)
     msgTop = msgTop + 1
   end
 
-  -- Modem warning strip if no modem
-  if not net.hasModem() then
-    comp.fillRect(mainX, msgTop, mainW, 1, roles.danger, colors.white, " ")
-    comp.drawText(mainX + 1, msgTop, ui.truncate("Attach a wired/wireless/ender modem!", mainW - 2), colors.white, roles.danger)
-    msgTop = msgTop + 1
+  -- Live Auto-Connect status strip
+  local connState = net.connectionState and net.connectionState() or (net.hasModem() and "searching" or "offline")
+  local stripBg = roles.surfaceAlt
+  local stripFg = roles.accent
+  if connState == "connected" then
+    stripBg = roles.barBg
+    stripFg = roles.success
+  elseif connState == "offline" then
+    stripBg = roles.danger
+    stripFg = colors.white
   end
+  local statusTxt = net.autoConnectSummary and net.autoConnectSummary() or "Attach a modem to auto-connect"
+  comp.fillRect(mainX, msgTop, mainW, 1, stripBg, stripFg, " ")
+  comp.drawText(mainX + 1, msgTop, ui.truncate("\7 " .. statusTxt, mainW - 2), stripFg, stripBg)
+  msgTop = msgTop + 1
 
   -- Build wrapped message lines
   local msgBottom = y + h - 3
