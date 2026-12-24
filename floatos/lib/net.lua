@@ -43,6 +43,7 @@ function net.new(config, notify)
   local myId = os.getComputerID and os.getComputerID() or 0
   local self = {
     id = myId,
+    PROTOCOL = net.PROTOCOL,
     config = config,
     notify = notify,
     modems = {},         -- { {side="left", isWireless=true}, ... }

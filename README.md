@@ -46,6 +46,7 @@ Tambien puedes agregar un `Speaker` para recibir alertas sonoras en mensajes y `
 | App | Descripcion |
 |-----|-------------|
 | **FloatChat** | Mensajeria mesh por modem: canales, DMs con ACK `[OK]`, Buzz y envio de archivos |
+| **FloatWeb** | Navegador de internet asincrono (HTTP): busquedas DuckDuckGo Lite + fallback Wikipedia ES, enlaces clicables, favoritos y guardar paginas |
 | **FloatFiles** | Explorador de archivos con crear, borrar, editar, ejecutar `.lua` y enviar por modem |
 | **FloatTerm** | Shell real de CraftOS dentro de una ventana flotante (`vterm`) |
 | **FloatCode** | Editor Lua multilinea con resaltado de sintaxis y boton `Run` |
@@ -62,6 +63,7 @@ Tambien puedes agregar un `Speaker` para recibir alertas sonoras en mensajes y `
 - `F4`: Settings
 - `F5`: App Launcher
 - `F6`: SysMon
+- `F7`: FloatWeb (Navegador)
 - `F12`: Salir limpiamente a CraftOS
 - `DEL` / `TAB` durante el splash de arranque: abortar a CraftOS
 

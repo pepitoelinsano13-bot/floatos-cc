@@ -82,7 +82,7 @@ function hardware.draw(win, comp, roles, sys)
 
   elseif st.tab == "mesh" then
     local net = sys.net
-    comp.drawText(x + 1, by, "FloatMesh Protocol: " .. net.PROTOCOL, roles.accent, roles.surface, w - 2)
+    comp.drawText(x + 1, by, "FloatMesh Protocol: " .. tostring(net.PROTOCOL or "floatos_mesh_v1"), roles.accent, roles.surface, w - 2)
     comp.drawText(x + 1, by + 1, "Node ID: #" .. tostring(net.id) .. " | TX:" .. net.txCount .. " RX:" .. net.rxCount, roles.text, roles.surface, w - 2)
     ui.drawButton(comp, win.hm, "hw_rescan", x + 1, by + 2, 11, "Rescan", roles.selFg, roles.accent)
     ui.drawButton(comp, win.hm, "hw_ping", x + 13, by + 2, 12, "Broadcast", colors.black, roles.success)

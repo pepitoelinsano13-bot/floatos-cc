@@ -20,7 +20,7 @@ local function defaultConfig()
     wallpaper = "grid",
     soundAlerts = true,
     clockFormat = "24h",
-    version = "1.0.0",
+    version = "1.1.0",
     repoOwner = "pepitoelinsano13-bot",
     repoName = "floatos-cc",
     repoBranch = "main",

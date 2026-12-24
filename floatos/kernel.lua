@@ -95,7 +95,7 @@ local function drawCompanionConsole(sys)
   line(11, string.rep("\140", math.max(1, nw)), colors.gray)
   line(12, "Keyboard forwards to bottom monitor!", colors.white)
   line(13, "F1:Chat F2:Files F3:Term F4:Prefs", colors.lightGray)
-  line(14, "F5:Launcher  F6:SysMon  F12:Exit", colors.lightGray)
+  line(14, "F5:Apps F6:SysMon F7:Web F12:Exit", colors.lightGray)
   if #sys.net.pendingOffers > 0 then
     line(16, "Incoming file: " .. sys.net.pendingOffers[1].name, colors.orange)
   end
@@ -410,6 +410,10 @@ function kernel.run()
         sys.dirty = true
       end
 
+    elseif evName == "http_success" or evName == "http_failure" then
+      wm.dispatchGlobalEvent({ type = evName, url = raw[2], handle = raw[3], err = raw[3] })
+      sys.dirty = true
+
     elseif evName == "peripheral" or evName == "peripheral_detach" then
       net.scanModems()
       net.broadcastPresence("hello")
@@ -552,6 +556,8 @@ function kernel.run()
         sys.dirty = true
       elseif keyCode == keys.f6 then
         sys.launchApp("sysmon")
+      elseif keyCode == keys.f7 then
+        sys.launchApp("browser")
       elseif keyCode == keys.f12 then
         sys.running = false
         sys.exitMode = "shell"

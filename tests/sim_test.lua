@@ -39,7 +39,7 @@ end
 -- Build CC:Tweaked keys table
 local function makeKeys()
   return {
-    f1 = 59, f2 = 60, f3 = 61, f4 = 62, f5 = 63, f6 = 64, f12 = 88,
+    f1 = 59, f2 = 60, f3 = 61, f4 = 62, f5 = 63, f6 = 64, f7 = 65, f12 = 88,
     backspace = 14, enter = 28, tab = 15, delete = 211, escape = 1,
     left = 203, right = 205, up = 200, down = 208,
     home = 199, ["end"] = 207, pageUp = 201, pageDown = 209,
@@ -579,7 +579,21 @@ do
   assertTrue(sys.wm.movingWinId == nil, "FloatMove completed")
   assertTrue(moveWin.x ~= origX or moveWin.y ~= origY, "Window repositioned via FloatMove")
 
-  print("  PASS (all 8 apps + OSK + FloatCalc + FloatMove verified)")
+  -- Regression test: exercise ALL tabs of hardware.lua (incl. Mesh/Net net.PROTOCOL) & settings.lua
+  local hwWin = sys.wm.findByApp("hardware")
+  for _, tab in ipairs({ "peripherals", "redstone", "mesh" }) do
+    hwWin.state.tab = tab
+    sys.wm.drawAll(comp, sys.roles)
+    assertTrue(hwWin.errorMsg == nil, "hardware.lua tab '" .. tab .. "' error: " .. tostring(hwWin.errorMsg))
+  end
+  local setWin = sys.wm.findByApp("settings")
+  for _, tab in ipairs({ "appearance", "display", "profile", "system" }) do
+    setWin.state.tab = tab
+    sys.wm.drawAll(comp, sys.roles)
+    assertTrue(setWin.errorMsg == nil, "settings.lua tab '" .. tab .. "' error: " .. tostring(setWin.errorMsg))
+  end
+
+  print("  PASS (all 9 apps + hardware/settings tabs + OSK + FloatCalc + FloatMove verified)")
 end
 
 print("=== TEST 5: 2-Node FloatMesh & FloatChat (discovery, #general, DM ACK, buzz, file transfer) ===")
@@ -771,6 +785,129 @@ do
 
   assertTrue(mon.blitCount > 0, "Strict startup.lua -> boot.lua -> kernel.lua rendered to bottom monitor")
   print("  PASS (startup.lua boots cleanly with require/package ONLY in _ENV, rendered " .. mon.blitCount .. " blit rows)")
+end
+
+print("\n=== TEST 7: FloatWeb Browser & HTML Engine ===")
+do
+  reloadFloatOSModules()
+  local vfs = makeVFS()
+  local lastReq = nil
+  local mockHttp = {
+    get = function() return nil end,
+    request = function(opts)
+      lastReq = (type(opts) == "table") and opts.url or opts
+      return true
+    end,
+  }
+  installMockGlobals({ fs = vfs, http = mockHttp })
+  local html = require("floatos.lib.html")
+  local config = require("floatos.lib.config")
+  local theme = require("floatos.lib.theme")
+  local compositor = require("floatos.lib.compositor")
+  local notifyLib = require("floatos.lib.notify")
+  local netLib = require("floatos.lib.net")
+  local oskLib = require("floatos.lib.osk")
+  local wmLib = require("floatos.lib.wm")
+  local registry = require("floatos.apps.registry")
+
+  -- 1. UTF-8 Spanish sanitization (using escapes so source stays 7-bit ASCII)
+  local utf8Sample = "Aeron\195\161utica espa\195\177ola \226\128\148 \194\161Hola!"
+  assertEq(html.sanitize(utf8Sample), "Aeronautica espanola - !Hola!", "html.sanitize UTF-8 Spanish")
+
+  -- 2. URL resolution incl. DDG redirect
+  assertEq(html.resolveUrl("https://example.com/a/b.html", "c.html"), "https://example.com/a/c.html", "relative URL")
+  assertEq(html.resolveUrl("https://example.com/a/b.html", "/root"), "https://example.com/root", "root-relative URL")
+  assertEq(html.resolveUrl("https://lite.duckduckgo.com/lite/", "//duckduckgo.com/l/?uddg=https%3A%2F%2Ftweaked.cc%2F"), "https://tweaked.cc/", "DDG uddg unwrap")
+
+  -- 3. FloatWeb async navigation, link tap, back, bookmark, save raw .lua
+  config.load()
+  local disp = makeDisplay(64, 28, true, "bottom")
+  local roles = theme.apply(disp, "midnight")
+  local comp = compositor.new(disp)
+  local notify = notifyLib.new()
+  local net = netLib.new(config, notify)
+  local osk = oskLib.new()
+  local sys = {
+    config = config, theme = theme, roles = roles, display = disp,
+    monitorSide = "bottom", isMonitor = true, comp = comp, notify = notify,
+    net = net, osk = osk, registry = registry, startedAt = 0,
+    requestRedraw = function() end,
+    applyTheme = function(t) roles = theme.apply(disp, t) end,
+    setDisplay = function() end,
+    launchApp = function(id, args) return sys.wm.open(registry.get(id), args) end,
+  }
+  sys.wm = wmLib.new(sys)
+
+  local win = sys.wm.open(registry.get("browser"), {})
+  assertTrue(win.errorMsg == nil, "FloatWeb init ok")
+  sys.wm.drawAll(comp, roles)
+  comp.flush(true)
+  assertEq(win.state.url, "float://home", "Starts at float://home")
+
+  -- Navigate to HTML page 1
+  win.app.onOpenArgs(win, { url = "https://example.com/index.html" }, sys)
+  assertEq(lastReq, "https://example.com/index.html", "Async http.request issued")
+  local page1Html = "<html><head><title>Aero Hub</title></head><body><h1>Bienvenido</h1><p>Sistema operativo flotante</p><a href='/script.lua'>Descargar Script</a></body></html>"
+  win.app.onBackgroundEvent(win, {
+    type = "http_success",
+    url = "https://example.com/index.html",
+    handle = {
+      getResponseHeaders = function() return { ["Content-Type"] = "text/html; charset=utf-8" } end,
+      readAll = function() return page1Html end,
+      close = function() end,
+    },
+  }, sys)
+  assertEq(win.state.pageTitle, "Aero Hub", "Parsed HTML title")
+  sys.wm.drawAll(comp, roles)
+  comp.flush(true)
+
+  -- Find clickable link in hit map and tap it
+  local linkHit = nil
+  for _, it in ipairs(win.hm.items) do
+    if it.id == "web_link" then linkHit = it; break end
+  end
+  assertTrue(linkHit ~= nil, "Clickable link registered in HitMap")
+  win.app.onEvent(win, { type = "touch", hit = linkHit }, sys)
+  assertEq(lastReq, "https://example.com/script.lua", "Link tap navigated to /script.lua")
+
+  -- Complete raw .lua download and save
+  win.app.onBackgroundEvent(win, {
+    type = "http_success",
+    url = "https://example.com/script.lua",
+    handle = {
+      getResponseHeaders = function() return { ["Content-Type"] = "text/plain" } end,
+      readAll = function() return "print('hello web')\n" end,
+      close = function() end,
+    },
+  }, sys)
+  assertTrue(win.state.isPlain == true, "Detected raw Lua plaintext")
+  win.app.onEvent(win, { type = "touch", hit = { id = "web_bm" } }, sys)
+  win.app.onEvent(win, { type = "touch", hit = { id = "web_save" } }, sys)
+  assertTrue(vfs.exists("/floatos/downloads/script.lua"), "Saved raw script to /floatos/downloads/script.lua")
+
+  -- Back button returns to page 1
+  win.app.onEvent(win, { type = "touch", hit = { id = "web_back" } }, sys)
+  assertEq(win.state.url, "https://example.com/index.html", "Back button returned to index.html")
+
+  -- Verify DDG failure auto-falls back to Wikipedia ES
+  win.app.onOpenArgs(win, { url = "create aeronautics" }, sys)
+  assertTrue(string.find(lastReq or "", "duckduckgo.com", 1, true) ~= nil, "Search uses DDG Lite first")
+  win.app.onBackgroundEvent(win, { type = "http_failure", url = lastReq, err = "429" }, sys)
+  assertTrue(string.find(lastReq or "", "es.wikipedia.org/w/api.php", 1, true) ~= nil, "Auto-fallback to Wikipedia ES on DDG failure")
+  win.app.onBackgroundEvent(win, {
+    type = "http_success",
+    url = lastReq,
+    handle = {
+      getResponseHeaders = function() return { ["Content-Type"] = "application/json" } end,
+      readAll = function() return '["create",["Minecraft"],["Juego"],["https://es.wikipedia.org/wiki/Minecraft"]]' end,
+      close = function() end,
+    },
+  }, sys)
+  assertTrue(win.errorMsg == nil, "Wikipedia fallback parsed cleanly")
+  sys.wm.drawAll(comp, roles)
+  comp.flush(true)
+
+  print("  PASS (sanitize, resolveUrl, async HTTP, links, back, bookmark, save, Wiki fallback)")
 end
 
 print("\nALL FLOATOS TESTS PASSED SUCCESSFULLY!")
